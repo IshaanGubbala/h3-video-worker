@@ -13,6 +13,10 @@ Input (job["input"]):
   lora_strength float default 1.0
   list_loras    bool  if true, only return {"loras": [...]}
   warmup        bool  if true, start ComfyUI and run a tiny 1-step clip so models sit in VRAM
+  enhance       bool  default true: rewrite the prompt into H3's structured format with the text encoder (sees the image)
+  enhance_system str  optional override for the rewriter's system prompt
+  raw_prompt    bool  default false: send the prompt as-is (no enhance, no auto-format)
+  workflow      dict  debug: run this ComfyUI API workflow and return its text/file outputs
 Env: COMFY_ARGS = extra ComfyUI CLI flags (space separated), e.g. "--fast"
 Env: H3_UNET, H3_CLIP, H3_VAE, H3_AUDIO_VAE = model filenames on the volume (required)
 Output: {"video": <base64 mp4>, "mime": "video/mp4", "seed", "width", "height", "frames", "seconds_taken", "loras"}
@@ -70,6 +74,70 @@ def wait_for_comfy(timeout=600):
             pass
         time.sleep(0.5)
     raise RuntimeError("ComfyUI did not start in time:\n" + log_tail())
+
+
+ALIGN_I2V = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+
+ENHANCE_SYSTEM = """You turn a user's short video idea into a prompt for the MiniMax H3 audio+video generator.
+Reply with ONLY the finished prompt, no preamble, no markdown. Use exactly this layout (blank line between parts):
+
+{align}integrated_multimodal_description: [Shot 1] <style>, <scene, subject, action, camera>
+overall_soundscape: <sounds>
+non_diegetic_music: <music or N/A>
+
+Rules:
+- English. Start [Shot 1] with the visual style (default: live-action, realistic, cinematic lighting).
+- {image_rule}
+- Describe what happens in present tense, in time order, sized for a clip of about {seconds} seconds. Concrete visual detail, no vague praise words.
+- Camera: one motion phrased like "The camera pushes in with small amplitude at slow speed" (motions: push in, pull out, pan left/right, truck left/right, tilt up/down, pedestal up/down, arc, tracking, static, slight shake, POV, zoom in/out; amplitude small/large; speed slow/fast). Use what the user asked for; otherwise pick one that suits the scene.
+- Single shot unless the user asks for cuts. Extra shots look like: [Shot 2] At 00:03.000, the camera cuts to ...
+- Speech only if the user asks for talking/singing. Format: the woman (S1) says softly: <d>[English] exact words</d>. Keep user-given words verbatim.
+- overall_soundscape: 1-3 sentences of concrete ambient sound, effects and non-verbal human sounds that fit the action.
+- non_diegetic_music: N/A unless the user asks for music.
+- No negative phrasing. Keep every element of the user's request; do not censor, soften, add warnings or refuse."""
+
+
+def format_prompt(text, has_image):
+    """Wrap a plain prompt into H3's three-field layout (used when enhance is off or fails)."""
+    if "integrated_multimodal_description:" in text:
+        if has_image and "<Picture 1>" not in text:
+            return ALIGN_I2V + "\n\n" + text
+        return text
+    out = (f"integrated_multimodal_description: [Shot 1] {text}\n\n"
+           "overall_soundscape: Natural ambient sound that matches the scene and the action.\n\n"
+           "non_diegetic_music: N/A")
+    return (ALIGN_I2V + "\n\n" + out) if has_image else out
+
+
+def enhance_prompt(job, text, image_name, seconds, seed, system=None):
+    sys_p = (system or ENHANCE_SYSTEM).format(
+        align=(ALIGN_I2V + "\n\n") if image_name else "",
+        image_rule=("<Picture 1> is the first frame. Describe its subject, look and setting faithfully "
+                    "and continue the motion from it." if image_name else "Invent concrete details for subject, setting and lighting."),
+        seconds=round(seconds))
+    chat = f"<|im_start|>system\n{sys_p}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
+    wf = {
+        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP, "type": "minimax", "device": "default"}},
+        "30": {"class_type": "TextGenerate", "inputs": {
+            "clip": ["3", 0], "prompt": chat, "max_length": 900,
+            "sampling_mode": "on", "sampling_mode.temperature": 0.7, "sampling_mode.top_k": 64,
+            "sampling_mode.top_p": 0.95, "sampling_mode.min_p": 0.05, "sampling_mode.repetition_penalty": 1.05,
+            "sampling_mode.presence_penalty": 0.0, "sampling_mode.seed": seed % (2**63),
+            "thinking": False, "use_default_template": True, "mtp": "off"}},
+        "31": {"class_type": "PreviewAny", "inputs": {"source": ["30", 0]}},
+    }
+    if image_name:
+        wf["6"] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
+        wf["30"]["inputs"]["image"] = ["6", 0]
+    runpod.serverless.progress_update(job, {"stage": "writing prompt"})
+    _, _, outs = run_prompt(job, wf)
+    texts = outs.get("31", {}).get("text") or []
+    out = (texts[0] if texts else "").strip()
+    if "</think>" in out:
+        out = out.split("</think>", 1)[1].strip()
+    if out.startswith("```"):
+        out = out.strip("`").split("\n", 1)[-1].strip()
+    return out
 
 
 def snap32(v):
@@ -188,7 +256,8 @@ def run_prompt(job, workflow):
         raise RuntimeError("ComfyUI execution error: " + json.dumps(status.get("messages"))[:2000])
     names = {"1": "load_unet", "3": "load_clip", "4": "load_vae", "5": "load_audio_vae", "7": "encode",
              "12": "sample", "13": "decode_video", "14": "decode_audio", "16": "save_mp4", "17": "lora"}
-    return find_outputs(hist), {names.get(k, k): v for k, v in timings.items() if v >= 0.05}
+    return (find_outputs(hist), {names.get(k, k): v for k, v in timings.items() if v >= 0.05},
+            hist.get("outputs", {}))
 
 
 def list_loras():
@@ -206,10 +275,14 @@ def handler(job):
     missing = [k for k, v in (("H3_UNET", UNET), ("H3_CLIP", CLIP), ("H3_VAE", VAE_VIDEO), ("H3_AUDIO_VAE", VAE_AUDIO)) if not v]
     if missing:
         return {"error": "endpoint env vars not set: " + ", ".join(missing)}
+    if isinstance(inp.get("workflow"), dict):
+        wait_for_comfy()
+        files, timings, outs = run_prompt(job, inp["workflow"])
+        return {"outputs": outs, "timings": timings, "seconds_taken": round(time.time() - t0, 1)}
     if inp.get("warmup"):
         wait_for_comfy()
         t_comfy = round(time.time() - t0, 1)
-        outputs, timings = run_prompt(job, build_workflow("warmup", None, 256, 256, 17, 0, 1, 12.0, 3.0))
+        outputs, timings, _ = run_prompt(job, build_workflow("warmup", None, 256, 256, 17, 0, 1, 12.0, 3.0))
         for o in outputs:
             try:
                 os.remove(os.path.join(COMFY_DIR, o.get("type", "output"), o.get("subfolder", ""), o["filename"]))
@@ -232,10 +305,22 @@ def handler(job):
     t_comfy = round(time.time() - t0, 1)
 
     image_name = save_input_image(inp["image"]) if inp.get("image") else None
-    wf = build_workflow(prompt, image_name, width, height, length, seed, steps,
+    prompt_used, enhanced, t_enh = prompt, False, 0.0
+    if not inp.get("raw_prompt"):
+        if inp.get("enhance", True):
+            t1 = time.time()
+            try:
+                out = enhance_prompt(job, prompt, image_name, seconds, seed, inp.get("enhance_system"))
+                if "integrated_multimodal_description:" in out:
+                    prompt_used, enhanced = out, True
+            except Exception as e:  # fall back to plain formatting
+                print("enhance failed:", e, flush=True)
+            t_enh = round(time.time() - t1, 1)
+        prompt_used = format_prompt(prompt_used, bool(image_name))
+    wf = build_workflow(prompt_used, image_name, width, height, length, seed, steps,
                         float(inp.get("shift_video", 12)), float(inp.get("shift_audio", 3)),
                         lora=(inp.get("lora") or None), lora_strength=float(inp.get("lora_strength", 1.0)))
-    outputs, timings = run_prompt(job, wf)
+    outputs, timings, _ = run_prompt(job, wf)
     videos = [o for o in outputs if o["filename"].lower().endswith((".mp4", ".webm", ".mkv", ".mov"))]
     if not videos:
         return {"error": "no video produced", "outputs": outputs, "log": log_tail(30)}
@@ -253,6 +338,7 @@ def handler(job):
         return {"error": f"video too large to return ({len(data)//1048576} MB base64); lower resolution or length"}
     return {"video": data, "mime": "video/mp4", "seed": seed, "width": width, "height": height,
             "frames": length, "seconds_taken": round(time.time() - t0, 1), "comfy_start": t_comfy,
+            "prompt_used": prompt_used, "enhanced": enhanced, "enhance_seconds": t_enh,
             "timings": timings, "loras": list_loras()}
 
 

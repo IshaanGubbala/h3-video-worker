@@ -70,6 +70,7 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
   <div class="card">
     <label class="lbl" for="prompt">Prompt</label>
     <textarea id="prompt" placeholder="Describe the motion, camera and sound. e.g. The woman turns toward the camera and smiles, slow push-in, soft ambient cafe noise."></textarea>
+    <label class="small" style="display:flex;align-items:center;gap:8px;margin-top:10px"><input type="checkbox" id="enhance" checked style="width:auto;margin:0"> Auto-format prompt for H3 (AI rewrite, sees your image, ~+10 s)</label>
     <button class="ghost" id="tpl" style="margin-top:8px">Insert structured template</button>
   </div>
 
@@ -123,6 +124,10 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
       <button class="ghost" id="reuseSeed">Reuse seed</button>
     </div>
     <div class="small" id="meta" style="margin-top:6px"></div>
+    <details id="usedBox" class="hidden" style="margin-top:8px"><summary class="small">Prompt sent to H3</summary>
+      <pre id="usedPrompt" class="small" style="white-space:pre-wrap;word-break:break-word;margin:8px 0"></pre>
+      <button class="ghost" id="useUsed">Edit this prompt (sends as-is)</button>
+    </details>
   </div>
 
   <div class="card hidden" id="histCard">
@@ -240,6 +245,9 @@ function prewarm() {
   api("run", { method: "POST", body: JSON.stringify({ input: { warmup: true } }) }).catch(() => {});
 }
 $("prompt").addEventListener("focus", prewarm);
+$("enhance").checked = store.get("enhance", "1") === "1";
+$("enhance").onchange = () => store.set("enhance", $("enhance").checked ? "1" : "0");
+$("useUsed").onclick = () => { $("prompt").value = $("usedPrompt").textContent; store.set("prompt", $("prompt").value); $("prompt").scrollIntoView({ behavior: "smooth" }); };
 
 // image: downscale client-side so uploads stay small
 $("file").onchange = async e => {
@@ -277,6 +285,8 @@ $("go").onclick = async () => {
   const d = dims();
   const input = { prompt, seconds: +$("seconds").value, ...d, seed: +$("seed").value, steps: +$("steps").value };
   if (imageDataUrl) input.image = imageDataUrl;
+  if (/^(For the target video|integrated_multimodal_description:)/.test(prompt)) input.raw_prompt = true;
+  else input.enhance = $("enhance").checked;
   if ($("lora").value) { input.lora = $("lora").value; input.lora_strength = +$("loraStr").value; }
   $("go").disabled = true; $("error").textContent = ""; $("jobCard").classList.remove("hidden"); setStatus("Submitting…", 2);
   try {
@@ -317,7 +327,8 @@ function done(out) {
   lastBlob = new Blob([bytes], { type: out.mime || "video/mp4" }); lastSeed = out.seed;
   const url = URL.createObjectURL(lastBlob);
   $("result").src = url; $("resultCard").classList.remove("hidden");
-  $("meta").textContent = `${out.width}×${out.height} · ${out.frames} frames · seed ${out.seed} · ${out.seconds_taken}s on GPU`;
+  $("meta").textContent = `${out.width}×${out.height} · ${out.frames} frames · seed ${out.seed} · ${out.seconds_taken}s on GPU` + (out.enhanced ? ` (prompt rewrite ${out.enhance_seconds}s)` : "");
+  if (out.prompt_used) { $("usedPrompt").textContent = out.prompt_used; $("usedBox").classList.remove("hidden"); }
   const v = document.createElement("video"); v.src = url; v.muted = true; v.playsInline = true; v.loop = true; v.autoplay = true;
   v.onclick = () => { $("result").src = url; $("result").scrollIntoView({ behavior: "smooth" }); };
   $("hist").prepend(v); $("histCard").classList.remove("hidden");
