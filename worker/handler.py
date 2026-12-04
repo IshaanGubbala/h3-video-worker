@@ -13,7 +13,7 @@ Input (job["input"]):
   lora_strength float default 1.0
   list_loras    bool  if true, only return {"loras": [...]}
   warmup        bool  if true, start ComfyUI and run a tiny 1-step clip so models sit in VRAM
-  enhance       bool  default true: rewrite the prompt into H3's structured format with the text encoder (sees the image)
+  enhance       bool  default false (needs a text encoder with an LM head; the H3 one has none): rewrite the prompt into H3's structured format with the text encoder (sees the image)
   enhance_system str  optional override for the rewriter's system prompt
   raw_prompt    bool  default false: send the prompt as-is (no enhance, no auto-format)
   workflow      dict  debug: run this ComfyUI API workflow and return its text/file outputs
@@ -307,7 +307,7 @@ def handler(job):
     image_name = save_input_image(inp["image"]) if inp.get("image") else None
     prompt_used, enhanced, t_enh = prompt, False, 0.0
     if not inp.get("raw_prompt"):
-        if inp.get("enhance", True):
+        if inp.get("enhance", False):
             t1 = time.time()
             try:
                 out = enhance_prompt(job, prompt, image_name, seconds, seed, inp.get("enhance_system"))

@@ -70,7 +70,7 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
   <div class="card">
     <label class="lbl" for="prompt">Prompt</label>
     <textarea id="prompt" placeholder="Describe the motion, camera and sound. e.g. The woman turns toward the camera and smiles, slow push-in, soft ambient cafe noise."></textarea>
-    <label class="small" style="display:flex;align-items:center;gap:8px;margin-top:10px"><input type="checkbox" id="enhance" checked style="width:auto;margin:0"> Auto-format prompt for H3 (AI rewrite, sees your image, ~+10 s)</label>
+    <label class="small" style="display:flex;align-items:center;gap:8px;margin-top:10px"><input type="checkbox" id="enhance" checked style="width:auto;margin:0"> Auto-format prompt into H3 layout</label>
     <button class="ghost" id="tpl" style="margin-top:8px">Insert structured template</button>
   </div>
 
@@ -286,7 +286,8 @@ $("go").onclick = async () => {
   const input = { prompt, seconds: +$("seconds").value, ...d, seed: +$("seed").value, steps: +$("steps").value };
   if (imageDataUrl) input.image = imageDataUrl;
   if (/^(For the target video|integrated_multimodal_description:)/.test(prompt)) input.raw_prompt = true;
-  else input.enhance = $("enhance").checked;
+  else if (!$("enhance").checked) input.raw_prompt = true;
+  input.enhance = false;
   if ($("lora").value) { input.lora = $("lora").value; input.lora_strength = +$("loraStr").value; }
   $("go").disabled = true; $("error").textContent = ""; $("jobCard").classList.remove("hidden"); setStatus("Submitting…", 2);
   try {
