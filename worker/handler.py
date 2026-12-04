@@ -12,6 +12,8 @@ Input (job["input"]):
   lora          str   optional filename in /runpod-volume/models/loras ("" or omitted = none)
   lora_strength float default 1.0
   list_loras    bool  if true, only return {"loras": [...]}
+  warmup        bool  if true, start ComfyUI and run a tiny 1-step clip so models sit in VRAM
+Env: COMFY_ARGS = extra ComfyUI CLI flags (space separated), e.g. "--fast"
 Env: H3_UNET, H3_CLIP, H3_VAE, H3_AUDIO_VAE = model filenames on the volume (required)
 Output: {"video": <base64 mp4>, "mime": "video/mp4", "seed", "width", "height", "frames", "seconds_taken", "loras"}
 """
@@ -42,7 +44,8 @@ MAX_OUTPUT_B64 = 19 * 1024 * 1024
 _proc = subprocess.Popen(
     ["python", "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188",
      "--disable-auto-launch", "--disable-metadata",
-     "--extra-model-paths-config", f"{COMFY_DIR}/extra_model_paths.yaml"],
+     "--extra-model-paths-config", f"{COMFY_DIR}/extra_model_paths.yaml"]
+    + os.environ.get("COMFY_ARGS", "").split(),
     cwd=COMFY_DIR, stdout=open(LOG, "w"), stderr=subprocess.STDOUT,
 )
 
@@ -143,6 +146,7 @@ def run_prompt(job, workflow):
 
     ws.settimeout(15)
     last_sent = 0
+    timings, cur, t_cur = {}, None, time.time()
     deadline = time.time() + 3600
     while time.time() < deadline:
         try:
@@ -161,7 +165,12 @@ def run_prompt(job, workflow):
             runpod.serverless.progress_update(job, {"stage": "sampling" if d.get("node") == "12" else "working",
                                                     "value": d.get("value"), "max": d.get("max")})
             last_sent = time.time()
-        elif t == "executing" and d.get("node") and time.time() - last_sent > 2:
+        if t == "executing":
+            now = time.time()
+            if cur:
+                timings[cur] = round(timings.get(cur, 0) + now - t_cur, 2)
+            cur, t_cur = d.get("node"), now
+        if t == "executing" and d.get("node") and time.time() - last_sent > 2:
             stage = {"1": "loading video model", "3": "loading text encoder", "7": "encoding prompt + image",
                      "12": "sampling", "13": "decoding video", "14": "decoding audio", "16": "encoding mp4"}.get(d["node"])
             if stage:
@@ -177,7 +186,9 @@ def run_prompt(job, workflow):
     status = hist.get("status", {})
     if status.get("status_str") == "error":
         raise RuntimeError("ComfyUI execution error: " + json.dumps(status.get("messages"))[:2000])
-    return find_outputs(hist)
+    names = {"1": "load_unet", "3": "load_clip", "4": "load_vae", "5": "load_audio_vae", "7": "encode",
+             "12": "sample", "13": "decode_video", "14": "decode_audio", "16": "save_mp4", "17": "lora"}
+    return find_outputs(hist), {names.get(k, k): v for k, v in timings.items() if v >= 0.05}
 
 
 def list_loras():
@@ -195,6 +206,17 @@ def handler(job):
     missing = [k for k, v in (("H3_UNET", UNET), ("H3_CLIP", CLIP), ("H3_VAE", VAE_VIDEO), ("H3_AUDIO_VAE", VAE_AUDIO)) if not v]
     if missing:
         return {"error": "endpoint env vars not set: " + ", ".join(missing)}
+    if inp.get("warmup"):
+        wait_for_comfy()
+        t_comfy = round(time.time() - t0, 1)
+        outputs, timings = run_prompt(job, build_workflow("warmup", None, 256, 256, 17, 0, 1, 12.0, 3.0))
+        for o in outputs:
+            try:
+                os.remove(os.path.join(COMFY_DIR, o.get("type", "output"), o.get("subfolder", ""), o["filename"]))
+            except OSError:
+                pass
+        return {"warm": True, "comfy_start": t_comfy, "timings": timings,
+                "seconds_taken": round(time.time() - t0, 1), "loras": list_loras()}
     if not prompt:
         return {"error": "prompt is required"}
     width, height = snap32(inp.get("width", 1280)), snap32(inp.get("height", 704))
@@ -207,12 +229,13 @@ def handler(job):
 
     runpod.serverless.progress_update(job, {"stage": "starting ComfyUI"})
     wait_for_comfy()
+    t_comfy = round(time.time() - t0, 1)
 
     image_name = save_input_image(inp["image"]) if inp.get("image") else None
     wf = build_workflow(prompt, image_name, width, height, length, seed, steps,
                         float(inp.get("shift_video", 12)), float(inp.get("shift_audio", 3)),
                         lora=(inp.get("lora") or None), lora_strength=float(inp.get("lora_strength", 1.0)))
-    outputs = run_prompt(job, wf)
+    outputs, timings = run_prompt(job, wf)
     videos = [o for o in outputs if o["filename"].lower().endswith((".mp4", ".webm", ".mkv", ".mov"))]
     if not videos:
         return {"error": "no video produced", "outputs": outputs, "log": log_tail(30)}
@@ -229,7 +252,8 @@ def handler(job):
     if len(data) > MAX_OUTPUT_B64:
         return {"error": f"video too large to return ({len(data)//1048576} MB base64); lower resolution or length"}
     return {"video": data, "mime": "video/mp4", "seed": seed, "width": width, "height": height,
-            "frames": length, "seconds_taken": round(time.time() - t0, 1), "loras": list_loras()}
+            "frames": length, "seconds_taken": round(time.time() - t0, 1), "comfy_start": t_comfy,
+            "timings": timings, "loras": list_loras()}
 
 
 runpod.serverless.start({"handler": handler})

@@ -230,9 +230,21 @@ $("tpl").onclick = () => {
 };
 $("prompt").oninput = () => store.set("prompt", $("prompt").value);
 
+// prewarm: boot a GPU worker while the user is still picking an image / typing (max once per 90 s)
+function prewarm() {
+  const { key, ep } = cfg();
+  if (!key || !ep || $("go").disabled) return;
+  const last = +store.get("warmAt", 0);
+  if (Date.now() - last < 90000) return;
+  store.set("warmAt", String(Date.now()));
+  api("run", { method: "POST", body: JSON.stringify({ input: { warmup: true } }) }).catch(() => {});
+}
+$("prompt").addEventListener("focus", prewarm);
+
 // image: downscale client-side so uploads stay small
 $("file").onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
+  prewarm();
   const bmp = await createImageBitmap(f, { imageOrientation: "from-image" });
   const max = 1280, s = Math.min(1, max / Math.max(bmp.width, bmp.height));
   const c = document.createElement("canvas"); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
