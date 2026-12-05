@@ -71,6 +71,7 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
     <label class="lbl" for="prompt">Prompt</label>
     <textarea id="prompt" placeholder="Describe the motion, camera and sound. e.g. The woman turns toward the camera and smiles, slow push-in, soft ambient cafe noise."></textarea>
     <label class="small" style="display:flex;align-items:center;gap:8px;margin-top:10px"><input type="checkbox" id="enhance" checked style="width:auto;margin:0"> Auto-format prompt into H3 layout</label>
+    <label class="small" style="display:flex;align-items:center;gap:8px;margin-top:6px"><input type="checkbox" id="aiRewrite" style="width:auto;margin:0"> AI rewrite (looks at image, ~3 s)</label>
     <button class="ghost" id="tpl" style="margin-top:8px">Insert structured template</button>
   </div>
 
@@ -247,6 +248,8 @@ function prewarm() {
 $("prompt").addEventListener("focus", prewarm);
 $("enhance").checked = store.get("enhance", "1") === "1";
 $("enhance").onchange = () => store.set("enhance", $("enhance").checked ? "1" : "0");
+$("aiRewrite").checked = store.get("aiRewrite", "1") === "1";
+$("aiRewrite").onchange = () => store.set("aiRewrite", $("aiRewrite").checked ? "1" : "0");
 $("useUsed").onclick = () => { $("prompt").value = $("usedPrompt").textContent; store.set("prompt", $("prompt").value); $("prompt").scrollIntoView({ behavior: "smooth" }); };
 
 // image: downscale client-side so uploads stay small
@@ -287,7 +290,7 @@ $("go").onclick = async () => {
   if (imageDataUrl) input.image = imageDataUrl;
   if (/^(For the target video|integrated_multimodal_description:)/.test(prompt)) input.raw_prompt = true;
   else if (!$("enhance").checked) input.raw_prompt = true;
-  input.enhance = false;
+  input.enhance = !input.raw_prompt && $("aiRewrite").checked;
   if ($("lora").value) { input.lora = $("lora").value; input.lora_strength = +$("loraStr").value; }
   $("go").disabled = true; $("error").textContent = ""; $("jobCard").classList.remove("hidden"); setStatus("Submitting…", 2);
   try {
@@ -328,7 +331,7 @@ function done(out) {
   lastBlob = new Blob([bytes], { type: out.mime || "video/mp4" }); lastSeed = out.seed;
   const url = URL.createObjectURL(lastBlob);
   $("result").src = url; $("resultCard").classList.remove("hidden");
-  $("meta").textContent = `${out.width}×${out.height} · ${out.frames} frames · seed ${out.seed} · ${out.seconds_taken}s on GPU` + (out.enhanced ? ` (prompt rewrite ${out.enhance_seconds}s)` : "");
+  $("meta").textContent = `${out.width}×${out.height} · ${out.frames} frames · seed ${out.seed} · ${out.seconds_taken}s on GPU` + (out.enhanced ? ` (prompt rewrite ${out.enhance_seconds}s)` : "") + (out.enhance_error ? " · rewrite failed, used template" : "");
   if (out.prompt_used) { $("usedPrompt").textContent = out.prompt_used; $("usedBox").classList.remove("hidden"); }
   const v = document.createElement("video"); v.src = url; v.muted = true; v.playsInline = true; v.loop = true; v.autoplay = true;
   v.onclick = () => { $("result").src = url; $("result").scrollIntoView({ behavior: "smooth" }); };

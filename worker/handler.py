@@ -13,7 +13,7 @@ Input (job["input"]):
   lora_strength float default 1.0
   list_loras    bool  if true, only return {"loras": [...]}
   warmup        bool  if true, start ComfyUI and run a tiny 1-step clip so models sit in VRAM
-  enhance       bool  default false (needs a text encoder with an LM head; the H3 one has none): rewrite the prompt into H3's structured format with the text encoder (sees the image)
+  enhance       bool  default false: rewrite the prompt into H3's structured format with a vision LLM on OpenRouter (env OPENROUTER_API_KEY, ENHANCE_MODEL)
   enhance_system str  optional override for the rewriter's system prompt
   raw_prompt    bool  default false: send the prompt as-is (no enhance, no auto-format)
   workflow      dict  debug: run this ComfyUI API workflow and return its text/file outputs
@@ -187,30 +187,42 @@ def format_prompt(text, has_image):
     return (ALIGN_I2V + "\n\n" + out) if has_image else out
 
 
+OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+ENHANCE_MODELS = [m for m in os.environ.get(
+    "ENHANCE_MODEL", "qwen/qwen3-vl-30b-a3b-instruct,mistralai/mistral-small-3.2-24b-instruct").split(",") if m]
+
+
+def _image_data_url(image_name, max_side=768):
+    """Downscaled JPEG of the input image so the rewriter can see the first frame."""
+    from PIL import Image
+    import io
+    im = Image.open(f"{COMFY_DIR}/input/{image_name}").convert("RGB")
+    im.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=85)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
 def enhance_prompt(job, text, image_name, seconds, seed, system=None):
+    """Rewrite the idea into H3's layout with a small vision LLM via OpenRouter."""
+    if not OPENROUTER_KEY:
+        raise RuntimeError("OPENROUTER_API_KEY not set")
     sys_p = (system or ENHANCE_SYSTEM).format(
         align=(ALIGN_I2V + "\n\n") if image_name else "",
-        image_rule=("<Picture 1> is the first frame. Describe its subject, look and setting faithfully "
-                    "and continue the motion from it." if image_name else "Invent concrete details for subject, setting and lighting."),
+        image_rule=("<Picture 1> is the attached image and the first frame. Describe its subject, look and setting "
+                    "faithfully and continue the motion from it." if image_name else "Invent concrete details for subject, setting and lighting."),
         seconds=round(seconds))
-    chat = f"<|im_start|>system\n{sys_p}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
-    wf = {
-        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP, "type": "minimax", "device": "default"}},
-        "30": {"class_type": "TextGenerate", "inputs": {
-            "clip": ["3", 0], "prompt": chat, "max_length": 900,
-            "sampling_mode": "on", "sampling_mode.temperature": 0.7, "sampling_mode.top_k": 64,
-            "sampling_mode.top_p": 0.95, "sampling_mode.min_p": 0.05, "sampling_mode.repetition_penalty": 1.05,
-            "sampling_mode.presence_penalty": 0.0, "sampling_mode.seed": seed % (2**63),
-            "thinking": False, "use_default_template": True, "mtp": "off"}},
-        "31": {"class_type": "PreviewAny", "inputs": {"source": ["30", 0]}},
-    }
+    content = [{"type": "text", "text": text}]
     if image_name:
-        wf["6"] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
-        wf["30"]["inputs"]["image"] = ["6", 0]
+        content.append({"type": "image_url", "image_url": {"url": _image_data_url(image_name)}})
     runpod.serverless.progress_update(job, {"stage": "writing prompt"})
-    _, _, outs = run_prompt(job, wf)
-    texts = outs.get("31", {}).get("text") or []
-    out = (texts[0] if texts else "").strip()
+    r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=60, headers={
+        "Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}, json={
+        "models": ENHANCE_MODELS, "max_tokens": 900, "temperature": 0.7, "seed": seed % (2**31),
+        "messages": [{"role": "system", "content": sys_p + "\nAll characters are adults."},
+                     {"role": "user", "content": content}]})
+    r.raise_for_status()
+    out = (r.json()["choices"][0]["message"].get("content") or "").strip()
     if "</think>" in out:
         out = out.split("</think>", 1)[1].strip()
     if out.startswith("```"):
@@ -383,7 +395,7 @@ def handler(job):
     t_comfy = round(time.time() - t0, 1)
 
     image_name = save_input_image(inp["image"]) if inp.get("image") else None
-    prompt_used, enhanced, t_enh = prompt, False, 0.0
+    prompt_used, enhanced, t_enh, enh_err = prompt, False, 0.0, None
     if not inp.get("raw_prompt"):
         if inp.get("enhance", False):
             t1 = time.time()
@@ -393,6 +405,7 @@ def handler(job):
                     prompt_used, enhanced = out, True
             except Exception as e:  # fall back to plain formatting
                 print("enhance failed:", e, flush=True)
+                enh_err = str(e)[:200]
             t_enh = round(time.time() - t1, 1)
         prompt_used = format_prompt(prompt_used, bool(image_name))
     wf = build_workflow(prompt_used, image_name, width, height, length, seed, steps,
@@ -416,7 +429,7 @@ def handler(job):
         return {"error": f"video too large to return ({len(data)//1048576} MB base64); lower resolution or length"}
     return {"video": data, "mime": "video/mp4", "seed": seed, "width": width, "height": height,
             "frames": length, "seconds_taken": round(time.time() - t0, 1), "comfy_start": t_comfy,
-            "prompt_used": prompt_used, "enhanced": enhanced, "enhance_seconds": t_enh,
+            "prompt_used": prompt_used, "enhanced": enhanced, "enhance_seconds": t_enh, "enhance_error": enh_err,
             "timings": timings, "loras": list_loras()}
 
 
