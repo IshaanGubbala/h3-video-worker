@@ -18,6 +18,7 @@ Input (job["input"]):
   enhance_system str  optional custom rewriter instructions ({image_rule}, {seconds} placeholders; JSON output contract appended)
   enhance_model str   optional OpenRouter model id(s), comma separated fallbacks (default env ENHANCE_MODEL)
   enhance_only  bool  return only the rewritten prompt (no video, no ComfyUI)
+  client_rewrite dict {model, seconds}: prompt was already rewritten in the browser (reported back only)
   raw_prompt    bool  default false: send the prompt as-is (no enhance, no auto-format)
   workflow      dict  debug: run this ComfyUI API workflow and return its text/file outputs
 Env: COMFY_ARGS = extra ComfyUI CLI flags (space separated), e.g. "--fast"
@@ -230,7 +231,6 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=Non
     content = [{"type": "text", "text": text}]
     if image_name:
         content.append({"type": "image_url", "image_url": {"url": _image_data_url(image_name)}})
-    runpod.serverless.progress_update(job, {"stage": "writing prompt"})
     r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=60, headers={
         "Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}, json={
         "models": models, "max_tokens": 1500, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
@@ -255,6 +255,22 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=Non
     snd = str(d.get("soundscape") or "Natural ambient sound that matches the scene and the action.").strip()
     return (f"integrated_multimodal_description: {desc}\n\n"
             f"overall_soundscape: {snd}\n\nnon_diegetic_music: {music}"), rj.get("model", "")
+
+
+MODELS_WARM = False
+
+
+def load_models(job):
+    """Tiny 1-step clip so every model sits in VRAM; later jobs skip the load."""
+    global MODELS_WARM
+    outputs, timings, _ = run_prompt(job, build_workflow("warmup", None, 256, 256, 17, 0, 1, 12.0, 3.0))
+    for o in outputs:
+        try:
+            os.remove(os.path.join(COMFY_DIR, o.get("type", "output"), o.get("subfolder", ""), o["filename"]))
+        except OSError:
+            pass
+    MODELS_WARM = True
+    return timings
 
 
 def snap32(v):
@@ -390,6 +406,7 @@ def list_loras():
 
 
 def handler(job):
+    global MODELS_WARM
     t0 = time.time()
     inp = job.get("input") or {}
     prompt = (inp.get("prompt") or "").strip()
@@ -405,12 +422,7 @@ def handler(job):
     if inp.get("warmup"):
         wait_for_comfy()
         t_comfy = round(time.time() - t0, 1)
-        outputs, timings, _ = run_prompt(job, build_workflow("warmup", None, 256, 256, 17, 0, 1, 12.0, 3.0))
-        for o in outputs:
-            try:
-                os.remove(os.path.join(COMFY_DIR, o.get("type", "output"), o.get("subfolder", ""), o["filename"]))
-            except OSError:
-                pass
+        timings = load_models(job)
         return {"warm": True, "comfy_start": t_comfy, "timings": timings, "prefetch": PREFETCH, "model_source": MODEL_SOURCE,
                 "seconds_taken": round(time.time() - t0, 1), "loras": list_loras()}
     if not prompt:
@@ -424,6 +436,7 @@ def handler(job):
     steps = int(inp.get("steps", 8))
 
     if inp.get("enhance_only"):  # preview the rewrite without generating (no ComfyUI needed)
+        runpod.serverless.progress_update(job, {"stage": "writing prompt"})
         image_name = save_input_image(inp["image"]) if inp.get("image") else None
         t1 = time.time()
         try:
@@ -440,30 +453,46 @@ def handler(job):
                 except OSError:
                     pass
 
+    image_name = save_input_image(inp["image"]) if inp.get("image") else None
+    prompt_used, enhanced, t_enh, enh_err, enh_model = prompt, False, 0.0, None, ""
+    do_enh = not inp.get("raw_prompt") and inp.get("enhance", False)
+    enh = {}
+
+    def _rewrite():  # network-bound; runs while ComfyUI boots and models load
+        t1 = time.time()
+        try:
+            enh["out"], enh["model"] = enhance_prompt(job, prompt, image_name, seconds, seed,
+                                                      inp.get("enhance_system"), inp.get("enhance_model"))
+        except Exception as e:
+            print("enhance failed:", e, flush=True)
+            enh["err"] = str(e)[:200]
+        enh["t"] = round(time.time() - t1, 1)
+
+    th = threading.Thread(target=_rewrite, daemon=True) if do_enh else None
+    if th:
+        th.start()
     runpod.serverless.progress_update(job, {"stage": "starting ComfyUI"})
     wait_for_comfy()
     t_comfy = round(time.time() - t0, 1)
-
-    image_name = save_input_image(inp["image"]) if inp.get("image") else None
-    prompt_used, enhanced, t_enh, enh_err, enh_model = prompt, False, 0.0, None, ""
+    if th and th.is_alive() and not MODELS_WARM:
+        runpod.serverless.progress_update(job, {"stage": "loading models + writing prompt"})
+        load_models(job)
+    if th:
+        th.join()
+        out, enh_model, enh_err, t_enh = enh.get("out", ""), enh.get("model", ""), enh.get("err"), enh.get("t", 0.0)
+        if "integrated_multimodal_description:" in out:
+            prompt_used, enhanced = out, True
+    cr = inp.get("client_rewrite")
+    if isinstance(cr, dict):  # the browser already rewrote the prompt while the GPU was starting
+        enhanced, enh_model, t_enh = True, str(cr.get("model", ""))[:100], float(cr.get("seconds", 0) or 0)
     if not inp.get("raw_prompt"):
-        if inp.get("enhance", False):
-            t1 = time.time()
-            try:
-                out, enh_model = enhance_prompt(job, prompt, image_name, seconds, seed,
-                                                inp.get("enhance_system"), inp.get("enhance_model"))
-                if "integrated_multimodal_description:" in out:
-                    prompt_used, enhanced = out, True
-            except Exception as e:  # fall back to plain formatting
-                print("enhance failed:", e, flush=True)
-                enh_err = str(e)[:200]
-            t_enh = round(time.time() - t1, 1)
         prompt_used = format_prompt(prompt_used, bool(image_name))
     wf = build_workflow(prompt_used, image_name, width, height, length, seed, steps,
                         float(inp.get("shift_video", 12)), float(inp.get("shift_audio", 3)),
                         lora=(inp.get("lora") or None), lora_strength=float(inp.get("lora_strength", 1.0)),
                         cache=float(inp.get("cache", 0) or 0))
     outputs, timings, _ = run_prompt(job, wf)
+    MODELS_WARM = True
     videos = [o for o in outputs if o["filename"].lower().endswith((".mp4", ".webm", ".mkv", ".mov"))]
     if not videos:
         return {"error": "no video produced", "outputs": outputs, "log": log_tail(30)}

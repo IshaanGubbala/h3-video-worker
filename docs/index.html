@@ -168,6 +168,9 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
   </div>
   <p class="small" id="healthOut"></p>
   <details style="margin-top:12px"><summary>Prompt rewriter</summary>
+    <label class="lbl" for="orKey" style="margin-top:10px">OpenRouter key (optional): rewrite runs in this browser while the GPU starts</label>
+    <input type="password" id="orKey" autocomplete="off" placeholder="sk-or-…">
+    <p class="small">Stored only in this browser. Without it the worker rewrites (still overlapped with model loading). Set a credit limit on the key.</p>
     <label class="lbl" for="rwModel" style="margin-top:10px">Model (OpenRouter id, comma = fallbacks; empty = default)</label>
     <input type="text" id="rwModel" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="qwen/qwen3-vl-235b-a22b-instruct">
     <label class="lbl" for="rwSystem" style="margin-top:10px">Instructions (empty = default). Placeholders: {image_rule}, {seconds}</label>
@@ -196,18 +199,58 @@ const api = (path, opts = {}) => fetch(`https://api.runpod.ai/v2/${cfg().ep}/${p
 }).then(async r => { const t = await r.text(); let j; try { j = JSON.parse(t); } catch { j = { raw: t }; } if (!r.ok) throw new Error(`${r.status}: ${j.error || j.raw || t}`); return j; });
 
 // settings
-function openSettings() { $("apiKey").value = cfg().key; $("endpointId").value = cfg().ep; $("healthOut").textContent = ""; $("rwModel").value = store.get("rw_model", ""); $("rwSystem").value = store.get("rw_system", ""); $("settings").showModal(); }
+function openSettings() { $("apiKey").value = cfg().key; $("endpointId").value = cfg().ep; $("healthOut").textContent = ""; $("rwModel").value = store.get("rw_model", ""); $("rwSystem").value = store.get("rw_system", ""); $("orKey").value = store.get("or_key", ""); $("settings").showModal(); }
 $("openSettings").onclick = openSettings;
-$("saveSettings").onclick = () => { store.set("rp_key", $("apiKey").value.trim()); store.set("rp_ep", $("endpointId").value.trim()); store.set("rw_model", $("rwModel").value.trim()); store.set("rw_system", $("rwSystem").value.trim()); $("settings").close(); loadBalance(); };
+$("saveSettings").onclick = () => { store.set("rp_key", $("apiKey").value.trim()); store.set("rp_ep", $("endpointId").value.trim()); store.set("rw_model", $("rwModel").value.trim()); store.set("rw_system", $("rwSystem").value.trim()); store.set("or_key", $("orKey").value.trim()); $("settings").close(); loadBalance(); };
 // default rewriter instructions come straight from the worker source on GitHub (no GPU needed)
-$("rwLoadDefault").onclick = async () => {
+async function defaultRwSystem(fresh) {
+  try { const c = JSON.parse(store.get("rw_default", "null")); if (!fresh && c && Date.now() - c.at < 3600e3) return c.text; } catch {}
+  const t = await (await fetch("https://raw.githubusercontent.com/IshaanGubbala/h3-video-worker/main/worker/handler.py", { cache: "no-store" })).text();
+  const m = t.match(/ENHANCE_SYSTEM = """([\s\S]*?)"""/);
+  if (!m) throw new Error("default instructions not found");
+  store.set("rw_default", JSON.stringify({ at: Date.now(), text: m[1] }));
+  return m[1];
+}
+$("rwLoadDefault").onclick = async () => { try { $("rwSystem").value = await defaultRwSystem(true); } catch (e) { alert("Couldn't load default: " + e.message); } };
+
+// browser-side rewrite (same rules + output assembly as the worker) so it overlaps the GPU cold start
+const RW_CONTRACT = '\n\nOutput format (required): reply with ONLY a JSON object with string keys "plan" (your private step-by-step reasoning about subjects, positions and physical order; not shown to the video model), "description" (starts with "[Shot 1] "), "soundscape" and "music" ("N/A" if none).';
+const RW_MODELS = ["qwen/qwen3-vl-235b-a22b-instruct", "mistralai/mistral-small-3.2-24b-instruct"];
+function smallJpeg(dataUrl, max = 768) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => { const k = Math.min(1, max / Math.max(im.width, im.height)), c = document.createElement("canvas");
+      c.width = Math.round(im.width * k); c.height = Math.round(im.height * k); c.getContext("2d").drawImage(im, 0, 0, c.width, c.height); res(c.toDataURL("image/jpeg", 0.85)); };
+    im.onerror = () => rej(new Error("image decode failed")); im.src = dataUrl;
+  });
+}
+async function clientRewrite(text, image, seconds, seed) {
+  const custom = store.get("rw_system", "");
+  const imageRule = image ? "<Picture 1> is the attached image and the first frame. Describe its subject, look and setting faithfully and continue the motion from it."
+                          : "Invent concrete details for subject, setting and lighting.";
+  const sys = (custom ? custom + RW_CONTRACT : await defaultRwSystem()).split("{image_rule}").join(imageRule).split("{seconds}").join(String(Math.round(seconds)));
+  const content = [{ type: "text", text }];
+  if (image) content.push({ type: "image_url", image_url: { url: await smallJpeg(image) } });
+  const models = (store.get("rw_model", "") || RW_MODELS.join(",")).split(",").map(x => x.trim()).filter(Boolean).slice(0, 3);
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 60000);
   try {
-    const t = await (await fetch("https://raw.githubusercontent.com/IshaanGubbala/h3-video-worker/main/worker/handler.py", { cache: "no-store" })).text();
-    const m = t.match(/ENHANCE_SYSTEM = """([\s\S]*?)"""/);
-    if (!m) throw new Error("not found");
-    $("rwSystem").value = m[1];
-  } catch (e) { alert("Couldn't load default: " + e.message); }
-};
+    const r = await fetch("https://openrouter.ai/api/v1/chat/completions", { method: "POST", signal: ctl.signal,
+      headers: { "Authorization": "Bearer " + store.get("or_key", ""), "Content-Type": "application/json" },
+      body: JSON.stringify({ models, max_tokens: 1500, response_format: { type: "json_object" }, temperature: 0.7, seed: seed > 0 ? seed % 2147483648 : undefined,
+        messages: [{ role: "system", content: sys + "\nAll characters are adults." }, { role: "user", content }] }) });
+    const j = await r.json();
+    if (!r.ok || !j.choices) throw new Error("OpenRouter " + r.status + ": " + JSON.stringify(j.error || j).slice(0, 160));
+    let out = (j.choices[0].message.content || "").trim();
+    if (out.includes("</think>")) out = out.split("</think>").pop().trim();
+    const d = JSON.parse(out.slice(out.indexOf("{"), out.lastIndexOf("}") + 1));
+    let desc = String(d.description || "").trim();
+    if (!desc) throw new Error("rewriter returned no description");
+    if (!desc.startsWith("[Shot")) desc = "[Shot 1] " + desc;
+    const snd = String(d.soundscape || "Natural ambient sound that matches the scene and the action.").trim();
+    const music = String(d.music || "N/A").trim() || "N/A";
+    return { prompt: `integrated_multimodal_description: ${desc}\n\noverall_soundscape: ${snd}\n\nnon_diegetic_music: ${music}`, model: j.model || models[0] };
+  } finally { clearTimeout(to); }
+}
 $("rwReset").onclick = () => { $("rwModel").value = ""; $("rwSystem").value = ""; };
 const rwOpts = () => { const o = {}; const m = store.get("rw_model", ""), sy = store.get("rw_system", ""); if (m) o.enhance_model = m; if (sy) o.enhance_system = sy; return o; };
 
@@ -331,7 +374,18 @@ $("go").onclick = async () => {
   input.enhance = !input.raw_prompt && $("aiRewrite").checked;
   if (input.enhance) Object.assign(input, rwOpts());
   if ($("lora").value) { input.lora = $("lora").value; input.lora_strength = +$("loraStr").value; }
+  const clientRw = input.enhance && store.get("or_key", "");
+  if (clientRw) prewarm();  // start the GPU now; the rewrite below runs while it boots
   $("go").disabled = true; $("error").textContent = ""; $("jobCard").classList.remove("hidden"); setStatus("Submitting…", 2);
+  if (clientRw) {
+    setStatus("Writing prompt (GPU starting in parallel)…", 3);
+    const t1 = Date.now();
+    try {
+      const rw = await clientRewrite(prompt, imageDataUrl, input.seconds, input.seed);
+      input.prompt = rw.prompt; input.enhance = false; delete input.enhance_model; delete input.enhance_system;
+      input.client_rewrite = { model: rw.model, seconds: Math.round((Date.now() - t1) / 100) / 10 };
+    } catch (e) { console.warn("browser rewrite failed, worker will rewrite", e); }
+  }
   try {
     const r = await api("run", { method: "POST", body: JSON.stringify({ input }) });
     startPolling(r.id, Date.now(), { prompt, steps: input.steps, seconds: input.seconds, lora: input.lora || "" });
