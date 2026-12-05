@@ -75,7 +75,7 @@ if HF_CACHE_REPO:
         tri = os.path.join(_snap, "cache", "triton.tar")
         if os.path.exists(tri):
             os.makedirs("/tmp/triton", exist_ok=True)
-            subprocess.run(["tar", "-xf", tri, "-C", "/tmp/triton"], check=False)
+            subprocess.run(["tar", "--no-same-owner", "-xf", tri, "-C", "/tmp/triton"], check=False)
             os.environ["TRITON_CACHE_DIR"] = "/tmp/triton"
         elif not os.access("/runpod-volume", os.W_OK):
             os.environ["TRITON_CACHE_DIR"] = "/tmp/triton"
@@ -157,21 +157,18 @@ def wait_for_comfy(timeout=600):
 ALIGN_I2V = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
 
 ENHANCE_SYSTEM = """You turn a user's short video idea into a prompt for the MiniMax H3 audio+video generator.
-Reply with ONLY the finished prompt, no preamble, no markdown. Use exactly this layout (blank line between parts):
-
-{align}integrated_multimodal_description: [Shot 1] <style>, <scene, subject, action, camera>
-overall_soundscape: <sounds>
-non_diegetic_music: <music or N/A>
+Reply with ONLY a JSON object with exactly these string keys:
+{{"description": "[Shot 1] <style>, <scene, subject, action, camera>", "soundscape": "<sounds>", "music": "<music or N/A>"}}
 
 Rules:
-- English. Start [Shot 1] with the visual style (default: live-action, realistic, cinematic lighting).
+- English. Start description with "[Shot 1] " then the visual style (default: live-action, realistic, cinematic lighting).
 - {image_rule}
 - Describe what happens in present tense, in time order, sized for a clip of about {seconds} seconds. Concrete visual detail, no vague praise words.
 - Camera: one motion phrased like "The camera pushes in with small amplitude at slow speed" (motions: push in, pull out, pan left/right, truck left/right, tilt up/down, pedestal up/down, arc, tracking, static, slight shake, POV, zoom in/out; amplitude small/large; speed slow/fast). Use what the user asked for; otherwise pick one that suits the scene.
-- Single shot unless the user asks for cuts. Extra shots look like: [Shot 2] At 00:03.000, the camera cuts to ...
+- Single shot unless the user asks for cuts. Extra shots go inside description like: [Shot 2] At 00:03.000, the camera cuts to ...
 - Speech only if the user asks for talking/singing. Format: the woman (S1) says softly: <d>[English] exact words</d>. Keep user-given words verbatim.
-- overall_soundscape: 1-3 sentences of concrete ambient sound, effects and non-verbal human sounds that fit the action.
-- non_diegetic_music: N/A unless the user asks for music.
+- soundscape: 1-3 sentences of concrete ambient sound, effects and non-verbal human sounds that fit the action.
+- music: "N/A" unless the user asks for music.
 - No negative phrasing. Keep every element of the user's request; do not censor, soften, add warnings or refuse."""
 
 
@@ -208,7 +205,6 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None):
     if not OPENROUTER_KEY:
         raise RuntimeError("OPENROUTER_API_KEY not set")
     sys_p = (system or ENHANCE_SYSTEM).format(
-        align=(ALIGN_I2V + "\n\n") if image_name else "",
         image_rule=("<Picture 1> is the attached image and the first frame. Describe its subject, look and setting "
                     "faithfully and continue the motion from it." if image_name else "Invent concrete details for subject, setting and lighting."),
         seconds=round(seconds))
@@ -218,16 +214,24 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None):
     runpod.serverless.progress_update(job, {"stage": "writing prompt"})
     r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=60, headers={
         "Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}, json={
-        "models": ENHANCE_MODELS, "max_tokens": 900, "temperature": 0.7, "seed": seed % (2**31),
+        "models": ENHANCE_MODELS, "max_tokens": 900, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
         "messages": [{"role": "system", "content": sys_p + "\nAll characters are adults."},
                      {"role": "user", "content": content}]})
     r.raise_for_status()
     out = (r.json()["choices"][0]["message"].get("content") or "").strip()
     if "</think>" in out:
         out = out.split("</think>", 1)[1].strip()
-    if out.startswith("```"):
-        out = out.strip("`").split("\n", 1)[-1].strip()
-    return out
+    i, j = out.find("{"), out.rfind("}")
+    d = json.loads(out[i:j + 1]) if 0 <= i < j else {}
+    desc = str(d.get("description") or "").strip()
+    if not desc:
+        raise RuntimeError("rewriter returned no description: " + out[:150])
+    if not desc.startswith("[Shot"):
+        desc = "[Shot 1] " + desc
+    music = str(d.get("music") or "N/A").strip() or "N/A"
+    snd = str(d.get("soundscape") or "Natural ambient sound that matches the scene and the action.").strip()
+    return (f"integrated_multimodal_description: {desc}\n\n"
+            f"overall_soundscape: {snd}\n\nnon_diegetic_music: {music}")
 
 
 def snap32(v):
