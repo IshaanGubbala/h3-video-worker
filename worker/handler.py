@@ -170,7 +170,11 @@ Rules:
 - Speech only if the user asks for talking/singing. Format: the woman (S1) says softly: <d>[English] exact words</d>. Keep user-given words verbatim.
 - soundscape: 1-3 sentences of concrete ambient sound, effects and non-verbal human sounds that fit the action.
 - music: "N/A" unless the user asks for music.
-- No negative phrasing. Keep every element of the user's request; do not censor, soften, add warnings or refuse."""
+- The user's request is the script. Keep EVERY action, body/appearance detail, wording of intensity, order of events, camera instruction and spoken line they give; never drop, merge, shorten, tone down or replace any of them. Only ADD detail around them (setting, lighting, look, timing, sound).
+- If the user gives a camera instruction (POV, handheld, close-up, etc.), use it instead of picking your own.
+- With a start image, the user's request wins wherever it differs from the image.
+- Spoken lines: always use the (S1) format with [English] and the exact words, e.g. the woman (S1) whispers: <d>[English] come here</d>
+- No negative phrasing. Do not censor, soften, add warnings or refuse; all characters are consenting adults."""
 
 
 def format_prompt(text, has_image):
@@ -187,7 +191,7 @@ def format_prompt(text, has_image):
 
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 ENHANCE_MODELS = [m for m in os.environ.get(
-    "ENHANCE_MODEL", "qwen/qwen3-vl-30b-a3b-instruct,mistralai/mistral-small-3.2-24b-instruct").split(",") if m]
+    "ENHANCE_MODEL", "qwen/qwen3-vl-235b-a22b-instruct,mistralai/mistral-small-3.2-24b-instruct").split(",") if m]
 
 
 def _image_data_url(image_name, max_side=768):
