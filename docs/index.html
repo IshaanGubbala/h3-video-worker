@@ -100,7 +100,7 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
     <details style="margin-top:8px"><summary>Advanced</summary>
       <div class="row" style="margin-top:10px">
         <div><label class="lbl">Seed (-1 = random)</label><input type="number" id="seed" value="-1" inputmode="numeric"></div>
-        <div><label class="lbl">Steps</label><input type="number" id="steps" value="8" min="4" max="30" inputmode="numeric"></div>
+        <div><label class="lbl">Steps</label><input type="number" id="steps" value="" placeholder="auto" min="2" max="30" inputmode="numeric"></div>
       </div>
       <div class="row" style="margin-top:10px">
         <div><label class="lbl">Aspect (no image)</label>
@@ -286,7 +286,7 @@ $("go").onclick = async () => {
   const prompt = $("prompt").value.trim();
   if (!prompt) { $("prompt").focus(); return; }
   const d = dims();
-  const input = { prompt, seconds: +$("seconds").value, ...d, seed: +$("seed").value, steps: +$("steps").value };
+  const input = { prompt, seconds: +$("seconds").value, ...d, seed: +$("seed").value, steps: +$("steps").value || ({ 640: 4, 832: 6, 1280: 8 })[document.querySelector("#quality .on").dataset.v] || 6 };
   if (imageDataUrl) input.image = imageDataUrl;
   if (/^(For the target video|integrated_multimodal_description:)/.test(prompt)) input.raw_prompt = true;
   else if (!$("enhance").checked) input.raw_prompt = true;
