@@ -11,6 +11,7 @@ Input (job["input"]):
   shift_audio   float default 3
   lora          str   optional filename in /runpod-volume/models/loras ("" or omitted = none)
   lora_strength float default 1.0
+  cache         float default 0 (off): EasyCache reuse threshold, e.g. 0.2; skips near-duplicate denoise steps
   list_loras    bool  if true, only return {"loras": [...]}
   warmup        bool  if true, start ComfyUI and run a tiny 1-step clip so models sit in VRAM
   enhance       bool  default false: rewrite the prompt into H3's structured format with a vision LLM on OpenRouter (env OPENROUTER_API_KEY, ENHANCE_MODEL)
@@ -244,7 +245,7 @@ def frame_count(seconds):
 
 
 def build_workflow(prompt, image_name, width, height, length, seed, steps, shift_v, shift_a,
-                   lora=None, lora_strength=1.0):
+                   lora=None, lora_strength=1.0, cache=0.0):
     wf = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET, "weight_dtype": "default"}},
         "2": {"class_type": "MiniMaxH3SigmaShift", "inputs": {"model": ["1", 0], "shift_video": shift_v, "shift_audio": shift_a}},
@@ -269,6 +270,12 @@ def build_workflow(prompt, image_name, width, height, length, seed, steps, shift
         wf["17"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
             "model": ["1", 0], "lora_name": lora, "strength_model": lora_strength}}
         wf["2"]["inputs"]["model"] = ["17", 0]
+    if cache and cache > 0:
+        # EasyCache: reuse the transformer output on steps where it barely changes
+        wf["18"] = {"class_type": "EasyCache", "inputs": {
+            "model": ["2", 0], "reuse_threshold": float(cache), "start_percent": 0.15, "end_percent": 0.95, "verbose": False}}
+        wf["10"]["inputs"]["model"] = ["18", 0]
+        wf["11"]["inputs"]["model"] = ["18", 0]
     if image_name:
         wf["6"] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
         wf["7"]["inputs"]["first_frame"] = ["6", 0]
@@ -414,7 +421,8 @@ def handler(job):
         prompt_used = format_prompt(prompt_used, bool(image_name))
     wf = build_workflow(prompt_used, image_name, width, height, length, seed, steps,
                         float(inp.get("shift_video", 12)), float(inp.get("shift_audio", 3)),
-                        lora=(inp.get("lora") or None), lora_strength=float(inp.get("lora_strength", 1.0)))
+                        lora=(inp.get("lora") or None), lora_strength=float(inp.get("lora_strength", 1.0)),
+                        cache=float(inp.get("cache", 0) or 0))
     outputs, timings, _ = run_prompt(job, wf)
     videos = [o for o in outputs if o["filename"].lower().endswith((".mp4", ".webm", ".mkv", ".mov"))]
     if not videos:
