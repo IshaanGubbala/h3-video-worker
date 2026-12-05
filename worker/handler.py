@@ -23,6 +23,8 @@ Output: {"video": <base64 mp4>, "mime": "video/mp4", "seed", "width", "height", 
 """
 import base64
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import os
 import random
 import subprocess
@@ -44,6 +46,45 @@ VAE_VIDEO = os.environ.get("H3_VAE", "")
 VAE_AUDIO = os.environ.get("H3_AUDIO_VAE", "")
 LORA_DIR = "/runpod-volume/models/loras"
 MAX_OUTPUT_B64 = 19 * 1024 * 1024
+
+# Prefetch: read model files with big parallel sequential reads so they land in the page cache
+# before ComfyUI's mmap page-faults through them (network volume random reads are slow).
+MODEL_ROOT = "/runpod-volume/models"
+PREFETCH = {}
+
+
+def _prefetch_file(path, workers=8, chunk=64 << 20):
+    t = time.time()
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    fd = os.open(path, os.O_RDONLY)
+    def read_range(off):
+        end = min(off + chunk, size)
+        while off < end:
+            b = os.pread(fd, min(16 << 20, end - off), off)
+            if not b:
+                break
+            off += len(b)
+    with ThreadPoolExecutor(workers) as ex:
+        list(ex.map(read_range, range(0, size, chunk)))
+    os.close(fd)
+    dt = time.time() - t
+    PREFETCH[os.path.basename(path)] = {"gb": round(size / 1e9, 1), "s": round(dt, 1), "mb_s": round(size / 1e6 / max(dt, 1e-3))}
+
+
+def _prefetch_all():
+    if os.environ.get("PREFETCH", "1") == "0":
+        return
+    # text encoder first: it is needed first
+    for sub, name in (("text_encoders", CLIP), ("diffusion_models", UNET), ("vae", VAE_VIDEO), ("vae", VAE_AUDIO)):
+        if name:
+            _prefetch_file(os.path.join(MODEL_ROOT, sub, name))
+    print("prefetch:", PREFETCH, flush=True)
+
+
+threading.Thread(target=_prefetch_all, daemon=True).start()
 
 _proc = subprocess.Popen(
     ["python", "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188",
@@ -288,7 +329,7 @@ def handler(job):
                 os.remove(os.path.join(COMFY_DIR, o.get("type", "output"), o.get("subfolder", ""), o["filename"]))
             except OSError:
                 pass
-        return {"warm": True, "comfy_start": t_comfy, "timings": timings,
+        return {"warm": True, "comfy_start": t_comfy, "timings": timings, "prefetch": PREFETCH,
                 "seconds_taken": round(time.time() - t0, 1), "loras": list_loras()}
     if not prompt:
         return {"error": "prompt is required"}
