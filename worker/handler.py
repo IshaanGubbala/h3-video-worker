@@ -53,7 +53,7 @@ MODEL_ROOT = "/runpod-volume/models"
 PREFETCH = {}
 
 
-def _prefetch_file(path, workers=int(os.environ.get("PREFETCH_THREADS", "12")), chunk=64 << 20):
+def _prefetch_file(path, workers=8, chunk=64 << 20):
     t = time.time()
     try:
         size = os.path.getsize(path)
@@ -77,13 +77,10 @@ def _prefetch_file(path, workers=int(os.environ.get("PREFETCH_THREADS", "12")), 
 def _prefetch_all():
     if os.environ.get("PREFETCH", "1") == "0":
         return
-    # all files concurrently: a network volume gives more total throughput to parallel streams
-    files = [os.path.join(MODEL_ROOT, sub, name) for sub, name in
-             (("text_encoders", CLIP), ("diffusion_models", UNET), ("vae", VAE_VIDEO), ("vae", VAE_AUDIO)) if name]
-    t = time.time()
-    with ThreadPoolExecutor(len(files) or 1) as ex:
-        list(ex.map(_prefetch_file, files))
-    PREFETCH["_total_s"] = round(time.time() - t, 1)
+    # text encoder first: it is needed first
+    for sub, name in (("text_encoders", CLIP), ("diffusion_models", UNET), ("vae", VAE_VIDEO), ("vae", VAE_AUDIO)):
+        if name:
+            _prefetch_file(os.path.join(MODEL_ROOT, sub, name))
     print("prefetch:", PREFETCH, flush=True)
 
 
