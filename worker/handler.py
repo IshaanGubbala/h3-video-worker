@@ -44,12 +44,49 @@ UNET = os.environ.get("H3_UNET", "")
 CLIP = os.environ.get("H3_CLIP", "")
 VAE_VIDEO = os.environ.get("H3_VAE", "")
 VAE_AUDIO = os.environ.get("H3_AUDIO_VAE", "")
-LORA_DIR = "/runpod-volume/models/loras"
+# Model source: Runpod model cache (HF repo on local NVMe) if configured & present, else the network volume.
+HF_CACHE_REPO = os.environ.get("HF_CACHE_REPO", "")
+MODEL_ROOT = "/runpod-volume/models"
+EXTRA_PATHS = f"{COMFY_DIR}/extra_model_paths.yaml"
+MODEL_SOURCE = "network-volume"
+
+
+def _hf_snapshot(repo):
+    base = f"/runpod-volume/huggingface-cache/hub/models--{repo.replace('/', '--')}"
+    try:
+        ref = open(f"{base}/refs/main").read().strip()
+        if os.path.isdir(f"{base}/snapshots/{ref}"):
+            return f"{base}/snapshots/{ref}"
+        snaps = sorted(os.listdir(f"{base}/snapshots"))
+        return f"{base}/snapshots/{snaps[-1]}" if snaps else None
+    except OSError:
+        return None
+
+
+if HF_CACHE_REPO:
+    _snap = _hf_snapshot(HF_CACHE_REPO)
+    if _snap:
+        MODEL_ROOT, MODEL_SOURCE = _snap, "model-cache"
+        EXTRA_PATHS = "/tmp/extra_model_paths.yaml"
+        with open(EXTRA_PATHS, "w") as f:
+            f.write(f"cache:\n  base_path: {_snap}\n  diffusion_models: diffusion_models\n"
+                    "  text_encoders: text_encoders\n  vae: vae\n  loras: loras\n")
+        # Triton kernel cache ships in the repo as a tarball; unpack to local disk.
+        tri = os.path.join(_snap, "cache", "triton.tar")
+        if os.path.exists(tri):
+            os.makedirs("/tmp/triton", exist_ok=True)
+            subprocess.run(["tar", "-xf", tri, "-C", "/tmp/triton"], check=False)
+            os.environ["TRITON_CACHE_DIR"] = "/tmp/triton"
+        elif not os.access("/runpod-volume", os.W_OK):
+            os.environ["TRITON_CACHE_DIR"] = "/tmp/triton"
+    else:
+        print(f"HF_CACHE_REPO={HF_CACHE_REPO} not found in model cache; using network volume", flush=True)
+
+LORA_DIR = os.path.join(MODEL_ROOT, "loras")
 MAX_OUTPUT_B64 = 19 * 1024 * 1024
 
 # Prefetch: read model files with big parallel sequential reads so they land in the page cache
 # before ComfyUI's mmap page-faults through them (network volume random reads are slow).
-MODEL_ROOT = "/runpod-volume/models"
 PREFETCH = {}
 
 
@@ -89,7 +126,7 @@ threading.Thread(target=_prefetch_all, daemon=True).start()
 _proc = subprocess.Popen(
     ["python", "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188",
      "--disable-auto-launch", "--disable-metadata",
-     "--extra-model-paths-config", f"{COMFY_DIR}/extra_model_paths.yaml"]
+     "--extra-model-paths-config", EXTRA_PATHS]
     + os.environ.get("COMFY_ARGS", "").split(),
     cwd=COMFY_DIR, stdout=open(LOG, "w"), stderr=subprocess.STDOUT,
 )
@@ -329,7 +366,7 @@ def handler(job):
                 os.remove(os.path.join(COMFY_DIR, o.get("type", "output"), o.get("subfolder", ""), o["filename"]))
             except OSError:
                 pass
-        return {"warm": True, "comfy_start": t_comfy, "timings": timings, "prefetch": PREFETCH,
+        return {"warm": True, "comfy_start": t_comfy, "timings": timings, "prefetch": PREFETCH, "model_source": MODEL_SOURCE,
                 "seconds_taken": round(time.time() - t0, 1), "loras": list_loras()}
     if not prompt:
         return {"error": "prompt is required"}
