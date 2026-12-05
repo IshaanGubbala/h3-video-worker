@@ -160,13 +160,16 @@ def wait_for_comfy(timeout=600):
 ALIGN_I2V = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
 
 ENHANCE_SYSTEM = """You turn a user's short video idea into a prompt for the MiniMax H3 audio+video generator.
-Reply with ONLY a JSON object with exactly these string keys:
-{"description": "[Shot 1] <style>, <scene, subject, action, camera>", "soundscape": "<sounds>", "music": "<music or N/A>"}
+Reply with ONLY a JSON object with exactly these string keys, in this order:
+{"plan": "<your private reasoning, see below>", "description": "[Shot 1] <style>, <scene, subject, action, camera>", "soundscape": "<sounds>", "music": "<music or N/A>"}
+
+First fill "plan" (it is not shown to the video model): list every person/object/animal in the request with a short fixed name, where each one is (left/right/foreground/background, facing which way), and what state it is in. Then work out the physical cause and effect: what must move, turn, open, tilt or make room first so the next thing can happen, and write the full sequence as numbered steps in time order, adding any implied step the user did not spell out (e.g. if a container must rotate so two things can go inside, the rotation comes first and its opening ends up facing them, then each one enters, one after another). Check every step is physically possible from the previous one.
 
 Rules:
 - English. Start description with "[Shot 1] " then the visual style (default: live-action, realistic, cinematic lighting).
 - {image_rule}
-- Describe what happens in present tense, in time order, sized for a clip of about {seconds} seconds. Concrete visual detail, no vague praise words.
+- Describe what happens in present tense, following your plan's steps in order, sized for a clip of about {seconds} seconds. Concrete visual detail, no vague praise words.
+- Make the spatial logic explicit for the video model: name each subject the same way every time (no ambiguous "it"/"they" when several things are present), say where things are relative to each other, which way they turn (e.g. "rotates 90 degrees to the left so its open side faces the ball and the car"), and state each intermediate movement as its own sentence with a time marker when useful (At 00:02.000, ...).
 - Camera: one motion phrased like "The camera pushes in with small amplitude at slow speed" (motions: push in, pull out, pan left/right, truck left/right, tilt up/down, pedestal up/down, arc, tracking, static, slight shake, POV, zoom in/out; amplitude small/large; speed slow/fast). Use what the user asked for; otherwise pick one that suits the scene.
 - Single shot unless the user asks for cuts. Extra shots go inside description like: [Shot 2] At 00:03.000, the camera cuts to ...
 - Speech only if the user asks for talking/singing. Format: the woman (S1) says softly: <d>[English] exact words</d>. Keep user-given words verbatim.
@@ -208,6 +211,7 @@ def _image_data_url(image_name, max_side=768):
 
 
 ENHANCE_CONTRACT = ('\n\nOutput format (required): reply with ONLY a JSON object with string keys '
+                    '"plan" (your private step-by-step reasoning about subjects, positions and physical order; not shown to the video model), '
                     '"description" (starts with "[Shot 1] "), "soundscape" and "music" ("N/A" if none).')
 
 
@@ -229,7 +233,7 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=Non
     runpod.serverless.progress_update(job, {"stage": "writing prompt"})
     r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=60, headers={
         "Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}, json={
-        "models": models, "max_tokens": 900, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
+        "models": models, "max_tokens": 1500, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
         "messages": [{"role": "system", "content": sys_p + "\nAll characters are adults."},
                      {"role": "user", "content": content}]})
     if not r.ok:
