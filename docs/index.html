@@ -44,7 +44,9 @@ video{width:100%;border-radius:12px;background:#000;display:block}
 dialog{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:18px;width:min(520px,calc(100% - 24px));padding:18px}
 dialog::backdrop{background:rgba(0,0,0,.6)}
 .hist{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
-.hist video{aspect-ratio:1;object-fit:cover}
+.hist .item{position:relative}
+.hist img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px;background:#000;display:block;cursor:pointer}
+.hist .x{position:absolute;top:4px;right:4px;width:26px;height:26px;border-radius:13px;border:0;background:rgba(0,0,0,.65);color:#fff;font-size:15px;line-height:26px;padding:0}
 .hidden{display:none!important}
 details summary{color:var(--mute);font-size:14px;cursor:pointer}
 </style>
@@ -132,8 +134,14 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
   </div>
 
   <div class="card hidden" id="histCard">
-    <label class="lbl">This session</label>
-    <div class="hist" id="hist"></div>
+    <button class="ghost" id="histToggle" style="width:100%">Show history</button>
+    <div id="histBody" class="hidden" style="margin-top:10px">
+      <div class="hist" id="hist"></div>
+      <div style="display:flex;align-items:center;gap:10px;margin-top:10px">
+        <span class="small" id="histInfo" style="flex:1"></span>
+        <button class="ghost" id="histClear">Clear all</button>
+      </div>
+    </div>
   </div>
 
   <p class="small">First run after idle cold-starts a GPU (a few minutes). You only pay while a video is generating.</p>
@@ -295,12 +303,12 @@ $("go").onclick = async () => {
   $("go").disabled = true; $("error").textContent = ""; $("jobCard").classList.remove("hidden"); setStatus("Submitting…", 2);
   try {
     const r = await api("run", { method: "POST", body: JSON.stringify({ input }) });
-    startPolling(r.id, Date.now());
+    startPolling(r.id, Date.now(), { prompt, steps: input.steps, seconds: input.seconds, lora: input.lora || "" });
   } catch (e) { fail(e.message); }
 };
 
-function startPolling(id, started) {
-  currentJob = id; store.set("job", JSON.stringify({ id, started }));
+function startPolling(id, started, meta) {
+  currentJob = id; store.set("job", JSON.stringify({ id, started, meta }));
   stopTimers();
   tickTimer = setInterval(() => { const s = Math.round((Date.now() - started) / 1000); $("elapsed").textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} elapsed`; }, 1000);
   const poll = async () => {
@@ -312,7 +320,7 @@ function startPolling(id, started) {
         if (o.max) setStatus(`${o.stage || "Working"} — step ${o.value}/${o.max}`, 20 + 65 * o.value / o.max);
         else setStatus((o.stage || "Working") + "…", o.stage === "sampling" ? 25 : (o.stage && o.stage.startsWith("decod") ? 88 : o.stage === "encoding mp4" ? 95 : 15));
       }
-      else if (j.status === "COMPLETED") { stopTimers(); store.del("job"); done(j.output); }
+      else if (j.status === "COMPLETED") { stopTimers(); store.del("job"); done(j.output, meta); }
       else if (["FAILED", "CANCELLED", "TIMED_OUT"].includes(j.status)) { stopTimers(); store.del("job"); fail(`${j.status}: ${j.error || JSON.stringify(j.output || "")}`); }
     } catch (e) { setStatus("Connection hiccup, retrying… " + e.message); }
   };
@@ -321,23 +329,100 @@ function startPolling(id, started) {
 
 function fail(msg) { $("go").disabled = false; setStatus("Failed", 0); $("error").textContent = msg; }
 
-function done(out) {
+function showResult(blob, out, when) {
+  lastBlob = blob; lastSeed = out.seed;
+  $("result").src = URL.createObjectURL(blob); $("resultCard").classList.remove("hidden");
+  $("meta").textContent = (when ? new Date(when).toLocaleString() + " · " : "") + `${out.width}×${out.height} · ${out.frames} frames · seed ${out.seed} · ${out.seconds_taken}s on GPU` + (out.enhanced ? ` (prompt rewrite ${out.enhance_seconds}s)` : "") + (out.enhance_error ? " · rewrite failed, used template" : "");
+  $("usedPrompt").textContent = out.prompt_used || "";
+  $("usedBox").classList.toggle("hidden", !out.prompt_used);
+  $("result").scrollIntoView({ behavior: "smooth" });
+}
+
+function done(out, meta) {
   setTimeout(loadBalance, 4000);
   $("go").disabled = false;
   if (!out || out.error) return fail(out ? out.error : "No output");
   setStatus("Done", 100);
   if (out.loras) cacheLoras(out.loras);
   const bytes = Uint8Array.from(atob(out.video), c => c.charCodeAt(0));
-  lastBlob = new Blob([bytes], { type: out.mime || "video/mp4" }); lastSeed = out.seed;
-  const url = URL.createObjectURL(lastBlob);
-  $("result").src = url; $("resultCard").classList.remove("hidden");
-  $("meta").textContent = `${out.width}×${out.height} · ${out.frames} frames · seed ${out.seed} · ${out.seconds_taken}s on GPU` + (out.enhanced ? ` (prompt rewrite ${out.enhance_seconds}s)` : "") + (out.enhance_error ? " · rewrite failed, used template" : "");
-  if (out.prompt_used) { $("usedPrompt").textContent = out.prompt_used; $("usedBox").classList.remove("hidden"); }
-  const v = document.createElement("video"); v.src = url; v.muted = true; v.playsInline = true; v.loop = true; v.autoplay = true;
-  v.onclick = () => { $("result").src = url; $("result").scrollIntoView({ behavior: "smooth" }); };
-  $("hist").prepend(v); $("histCard").classList.remove("hidden");
-  $("result").scrollIntoView({ behavior: "smooth" });
+  const blob = new Blob([bytes], { type: out.mime || "video/mp4" });
+  showResult(blob, out);
+  saveClip(blob, out, meta || {});
 }
+
+// history: clips kept in this browser's IndexedDB so they survive refresh; panel starts collapsed
+const HDB = (() => {
+  let p;
+  const open = () => p || (p = new Promise((res, rej) => {
+    const r = indexedDB.open("h3-history", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("clips", { keyPath: "id", autoIncrement: true });
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+  const run = async (mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction("clips", mode); const req = fn(t.objectStore("clips"));
+      t.oncomplete = () => res(req && req.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+    });
+  };
+  return { add: c => run("readwrite", s => s.add(c)), all: () => run("readonly", s => s.getAll()),
+           del: id => run("readwrite", s => s.delete(id)), clear: () => run("readwrite", s => s.clear()) };
+})();
+let histOpen = false;
+
+function thumbOf(blob) {
+  return new Promise(res => {
+    const v = document.createElement("video"), url = URL.createObjectURL(blob);
+    const end = d => { clearTimeout(t); URL.revokeObjectURL(url); res(d); };
+    const t = setTimeout(() => end(null), 5000);
+    v.muted = true; v.playsInline = true; v.preload = "auto"; v.src = url;
+    v.onloadeddata = () => { v.currentTime = Math.min(1, (v.duration || 2) / 2); };
+    v.onseeked = () => {
+      try {
+        const k = 240 / Math.max(v.videoWidth, v.videoHeight), c = document.createElement("canvas");
+        c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
+        c.getContext("2d").drawImage(v, 0, 0, c.width, c.height); end(c.toDataURL("image/jpeg", 0.7));
+      } catch { end(null); }
+    };
+    v.onerror = () => end(null);
+  });
+}
+
+async function saveClip(blob, out, meta) {
+  try {
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    const rec = { created: Date.now(), blob, thumb: await thumbOf(blob), prompt: meta.prompt || "", steps: meta.steps, lora: meta.lora || "",
+      out: { width: out.width, height: out.height, frames: out.frames, seed: out.seed, seconds_taken: out.seconds_taken,
+             prompt_used: out.prompt_used || "", enhanced: out.enhanced, enhance_seconds: out.enhance_seconds } };
+    await HDB.add(rec);
+  } catch (e) { console.warn("history save failed", e); }
+  renderHist();
+}
+
+async function renderHist() {
+  let items = [];
+  try { items = await HDB.all(); } catch {}
+  items.sort((a, b) => b.id - a.id);
+  $("histCard").classList.toggle("hidden", !items.length);
+  $("histToggle").textContent = `${histOpen ? "Hide" : "Show"} history (${items.length})`;
+  $("histBody").classList.toggle("hidden", !histOpen);
+  $("hist").innerHTML = "";
+  if (!histOpen) return;
+  const mb = items.reduce((n, i) => n + (i.blob ? i.blob.size : 0), 0) / 1e6;
+  $("histInfo").textContent = `${mb.toFixed(0)} MB saved on this device`;
+  for (const it of items) {
+    const d = document.createElement("div"); d.className = "item";
+    const img = document.createElement("img"); img.alt = (it.prompt || "clip").slice(0, 80); img.title = it.prompt || "";
+    if (it.thumb) img.src = it.thumb;
+    img.onclick = () => { showResult(it.blob, it.out, it.created); };
+    const x = document.createElement("button"); x.className = "x"; x.textContent = "×"; x.setAttribute("aria-label", "Delete clip");
+    x.onclick = async e => { e.stopPropagation(); if (confirm("Delete this clip?")) { await HDB.del(it.id); renderHist(); } };
+    d.append(img, x); $("hist").append(d);
+  }
+}
+$("histToggle").onclick = () => { histOpen = !histOpen; renderHist(); };
+$("histClear").onclick = async () => { if (confirm("Delete all saved clips on this device?")) { await HDB.clear(); renderHist(); } };
+renderHist();
 
 $("cancel").onclick = async () => {
   if (!currentJob) return;
@@ -353,7 +438,7 @@ $("share").onclick = async () => {
 };
 
 // resume a job if the page was closed mid-generation
-try { const j = JSON.parse(store.get("job", "null")); if (j && Date.now() - j.started < 30 * 60e3) { $("jobCard").classList.remove("hidden"); $("go").disabled = true; startPolling(j.id, j.started); } } catch {}
+try { const j = JSON.parse(store.get("job", "null")); if (j && Date.now() - j.started < 30 * 60e3) { $("jobCard").classList.remove("hidden"); $("go").disabled = true; startPolling(j.id, j.started, j.meta); } } catch {}
 if (!cfg().key) setTimeout(openSettings, 300);
 </script>
 </body>
