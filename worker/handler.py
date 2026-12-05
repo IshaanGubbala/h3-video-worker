@@ -15,7 +15,9 @@ Input (job["input"]):
   list_loras    bool  if true, only return {"loras": [...]}
   warmup        bool  if true, start ComfyUI and run a tiny 1-step clip so models sit in VRAM
   enhance       bool  default false: rewrite the prompt into H3's structured format with a vision LLM on OpenRouter (env OPENROUTER_API_KEY, ENHANCE_MODEL)
-  enhance_system str  optional override for the rewriter's system prompt
+  enhance_system str  optional custom rewriter instructions ({image_rule}, {seconds} placeholders; JSON output contract appended)
+  enhance_model str   optional OpenRouter model id(s), comma separated fallbacks (default env ENHANCE_MODEL)
+  enhance_only  bool  return only the rewritten prompt (no video, no ComfyUI)
   raw_prompt    bool  default false: send the prompt as-is (no enhance, no auto-format)
   workflow      dict  debug: run this ComfyUI API workflow and return its text/file outputs
 Env: COMFY_ARGS = extra ComfyUI CLI flags (space separated), e.g. "--fast"
@@ -159,7 +161,7 @@ ALIGN_I2V = "For the target video, at 0.00 seconds into the target video, <Pictu
 
 ENHANCE_SYSTEM = """You turn a user's short video idea into a prompt for the MiniMax H3 audio+video generator.
 Reply with ONLY a JSON object with exactly these string keys:
-{{"description": "[Shot 1] <style>, <scene, subject, action, camera>", "soundscape": "<sounds>", "music": "<music or N/A>"}}
+{"description": "[Shot 1] <style>, <scene, subject, action, camera>", "soundscape": "<sounds>", "music": "<music or N/A>"}
 
 Rules:
 - English. Start description with "[Shot 1] " then the visual style (default: live-action, realistic, cinematic lighting).
@@ -205,25 +207,37 @@ def _image_data_url(image_name, max_side=768):
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def enhance_prompt(job, text, image_name, seconds, seed, system=None):
-    """Rewrite the idea into H3's layout with a small vision LLM via OpenRouter."""
+ENHANCE_CONTRACT = ('\n\nOutput format (required): reply with ONLY a JSON object with string keys '
+                    '"description" (starts with "[Shot 1] "), "soundscape" and "music" ("N/A" if none).')
+
+
+def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=None):
+    """Rewrite the idea into H3's layout with a vision LLM via OpenRouter. Returns (prompt, model_used).
+    system: optional custom instructions ({image_rule} and {seconds} are filled in; JSON contract is appended)."""
     if not OPENROUTER_KEY:
         raise RuntimeError("OPENROUTER_API_KEY not set")
-    sys_p = (system or ENHANCE_SYSTEM).format(
-        image_rule=("<Picture 1> is the attached image and the first frame. Describe its subject, look and setting "
-                    "faithfully and continue the motion from it." if image_name else "Invent concrete details for subject, setting and lighting."),
-        seconds=round(seconds))
+    image_rule = ("<Picture 1> is the attached image and the first frame. Describe its subject, look and setting "
+                  "faithfully and continue the motion from it." if image_name else "Invent concrete details for subject, setting and lighting.")
+    sys_p = (system.strip() + ENHANCE_CONTRACT) if (system and system.strip()) else ENHANCE_SYSTEM
+    sys_p = sys_p.replace("{image_rule}", image_rule).replace("{seconds}", str(round(seconds)))
+    if isinstance(models, str):
+        models = [m.strip() for m in models.split(",") if m.strip()]
+    models = (models or ENHANCE_MODELS)[:3]
     content = [{"type": "text", "text": text}]
     if image_name:
         content.append({"type": "image_url", "image_url": {"url": _image_data_url(image_name)}})
     runpod.serverless.progress_update(job, {"stage": "writing prompt"})
     r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=60, headers={
         "Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}, json={
-        "models": ENHANCE_MODELS, "max_tokens": 900, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
+        "models": models, "max_tokens": 900, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
         "messages": [{"role": "system", "content": sys_p + "\nAll characters are adults."},
                      {"role": "user", "content": content}]})
-    r.raise_for_status()
-    out = (r.json()["choices"][0]["message"].get("content") or "").strip()
+    if not r.ok:
+        raise RuntimeError(f"OpenRouter {r.status_code}: {r.text[:200]}")
+    rj = r.json()
+    if "choices" not in rj:
+        raise RuntimeError("OpenRouter: " + json.dumps(rj)[:200])
+    out = (rj["choices"][0]["message"].get("content") or "").strip()
     if "</think>" in out:
         out = out.split("</think>", 1)[1].strip()
     i, j = out.find("{"), out.rfind("}")
@@ -236,7 +250,7 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None):
     music = str(d.get("music") or "N/A").strip() or "N/A"
     snd = str(d.get("soundscape") or "Natural ambient sound that matches the scene and the action.").strip()
     return (f"integrated_multimodal_description: {desc}\n\n"
-            f"overall_soundscape: {snd}\n\nnon_diegetic_music: {music}")
+            f"overall_soundscape: {snd}\n\nnon_diegetic_music: {music}"), rj.get("model", "")
 
 
 def snap32(v):
@@ -405,17 +419,35 @@ def handler(job):
         seed = random.randint(0, 2**48)
     steps = int(inp.get("steps", 8))
 
+    if inp.get("enhance_only"):  # preview the rewrite without generating (no ComfyUI needed)
+        image_name = save_input_image(inp["image"]) if inp.get("image") else None
+        t1 = time.time()
+        try:
+            out, model = enhance_prompt(job, prompt, image_name, seconds, seed,
+                                        inp.get("enhance_system"), inp.get("enhance_model"))
+            return {"prompt_used": format_prompt(out, bool(image_name)), "enhance_model": model,
+                    "enhance_seconds": round(time.time() - t1, 1)}
+        except Exception as e:
+            return {"error": "rewrite failed: " + str(e)[:300]}
+        finally:
+            if image_name:
+                try:
+                    os.remove(f"{COMFY_DIR}/input/{image_name}")
+                except OSError:
+                    pass
+
     runpod.serverless.progress_update(job, {"stage": "starting ComfyUI"})
     wait_for_comfy()
     t_comfy = round(time.time() - t0, 1)
 
     image_name = save_input_image(inp["image"]) if inp.get("image") else None
-    prompt_used, enhanced, t_enh, enh_err = prompt, False, 0.0, None
+    prompt_used, enhanced, t_enh, enh_err, enh_model = prompt, False, 0.0, None, ""
     if not inp.get("raw_prompt"):
         if inp.get("enhance", False):
             t1 = time.time()
             try:
-                out = enhance_prompt(job, prompt, image_name, seconds, seed, inp.get("enhance_system"))
+                out, enh_model = enhance_prompt(job, prompt, image_name, seconds, seed,
+                                                inp.get("enhance_system"), inp.get("enhance_model"))
                 if "integrated_multimodal_description:" in out:
                     prompt_used, enhanced = out, True
             except Exception as e:  # fall back to plain formatting
@@ -445,7 +477,7 @@ def handler(job):
         return {"error": f"video too large to return ({len(data)//1048576} MB base64); lower resolution or length"}
     return {"video": data, "mime": "video/mp4", "seed": seed, "width": width, "height": height,
             "frames": length, "seconds_taken": round(time.time() - t0, 1), "comfy_start": t_comfy,
-            "prompt_used": prompt_used, "enhanced": enhanced, "enhance_seconds": t_enh, "enhance_error": enh_err,
+            "prompt_used": prompt_used, "enhanced": enhanced, "enhance_seconds": t_enh, "enhance_error": enh_err, "enhance_model": enh_model,
             "timings": timings, "loras": list_loras()}
 
 
