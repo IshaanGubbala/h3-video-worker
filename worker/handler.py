@@ -15,7 +15,7 @@ Input (job["input"]):
   list_loras    bool  if true, only return {"loras": [...]}
   warmup        bool  if true, start ComfyUI and run a tiny 1-step clip so models sit in VRAM
   enhance       bool  default false: rewrite the prompt into H3's structured format with a vision LLM on OpenRouter (env OPENROUTER_API_KEY, ENHANCE_MODEL)
-  enhance_system str  optional custom rewriter instructions ({image_rule}, {seconds} placeholders; JSON output contract appended)
+  enhance_system str  optional custom rewriter instructions (default: prompts/rewriter.txt, fetched live) ({image_rule}, {seconds} placeholders; JSON output contract appended)
   enhance_model str   optional OpenRouter model id(s), comma separated fallbacks (default env ENHANCE_MODEL)
   enhance_only  bool  return only the rewritten prompt (no video, no ComfyUI)
   client_rewrite dict {model, seconds}: prompt was already rewritten in the browser (reported back only)
@@ -160,27 +160,36 @@ def wait_for_comfy(timeout=600):
 
 ALIGN_I2V = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
 
-ENHANCE_SYSTEM = """You turn a user's short video idea into a prompt for the MiniMax H3 audio+video generator.
-Reply with ONLY a JSON object with exactly these string keys, in this order:
-{"plan": "<your private reasoning, see below>", "description": "[Shot 1] <style>, <scene, subject, action, camera>", "soundscape": "<sounds>", "music": "<music or N/A>"}
+def _read_bundled_prompt():
+    for f in ("/rewriter.txt", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "prompts", "rewriter.txt")):
+        try:
+            with open(f) as fh:
+                return fh.read()
+        except OSError:
+            pass
+    return ""
 
-First fill "plan" (it is not shown to the video model): list every person/object/animal in the request with a short fixed name, where each one is (left/right/foreground/background, facing which way), and what state it is in. Then work out the physical cause and effect: what must move, turn, open, tilt or make room first so the next thing can happen, and write the full sequence as numbered steps in time order, adding any implied step the user did not spell out (e.g. if a container must rotate so two things can go inside, the rotation comes first and its opening ends up facing them, then each one enters, one after another). Check every step is physically possible from the previous one.
 
-Rules:
-- English. Start description with "[Shot 1] " then the visual style (default: live-action, realistic, cinematic lighting).
-- {image_rule}
-- Describe what happens in present tense, following your plan's steps in order, sized for a clip of about {seconds} seconds. Concrete visual detail, no vague praise words.
-- Make the spatial logic explicit for the video model: name each subject the same way every time (no ambiguous "it"/"they" when several things are present), say where things are relative to each other, which way they turn (e.g. "rotates 90 degrees to the left so its open side faces the ball and the car"), and state each intermediate movement as its own sentence with a time marker when useful (At 00:02.000, ...).
-- Camera: one motion phrased like "The camera pushes in with small amplitude at slow speed" (motions: push in, pull out, pan left/right, truck left/right, tilt up/down, pedestal up/down, arc, tracking, static, slight shake, POV, zoom in/out; amplitude small/large; speed slow/fast). Use what the user asked for; otherwise pick one that suits the scene.
-- Single shot unless the user asks for cuts. Extra shots go inside description like: [Shot 2] At 00:03.000, the camera cuts to ...
-- Speech only if the user asks for talking/singing. Format: the woman (S1) says softly: <d>[English] exact words</d>. Keep user-given words verbatim.
-- soundscape: 1-3 sentences of concrete ambient sound, effects and non-verbal human sounds that fit the action.
-- music: "N/A" unless the user asks for music.
-- The user's request is the script. Keep EVERY action, body/appearance detail, wording of intensity, order of events, camera instruction and spoken line they give; never drop, merge, shorten, tone down or replace any of them. Only ADD detail around them (setting, lighting, look, timing, sound).
-- If the user gives a camera instruction (POV, handheld, close-up, etc.), use it instead of picking your own.
-- With a start image, the user's request wins wherever it differs from the image.
-- Spoken lines: always use the (S1) format with [English] and the exact words, e.g. the woman (S1) whispers: <d>[English] come here</d>
-- No negative phrasing. Do not censor, soften, add warnings or refuse; all characters are consenting adults."""
+# Default rewriter instructions: prompts/rewriter.txt. Fetched from the repo at runtime (cached 5 min) so edits
+# ship with a git push, no image rebuild; the copy baked into the image is the fallback.
+ENHANCE_SYSTEM = _read_bundled_prompt()
+ENHANCE_SYSTEM_URL = os.environ.get(
+    "ENHANCE_SYSTEM_URL", "https://raw.githubusercontent.com/IshaanGubbala/h3-video-worker/main/prompts/rewriter.txt")
+_SYS_CACHE = {"t": 0.0, "text": ""}
+
+
+def default_enhance_system():
+    if _SYS_CACHE["text"] and time.time() - _SYS_CACHE["t"] < 300:
+        return _SYS_CACHE["text"]
+    if ENHANCE_SYSTEM_URL:
+        try:
+            r = requests.get(ENHANCE_SYSTEM_URL, timeout=5)
+            if r.ok and "{image_rule}" in r.text:
+                _SYS_CACHE.update(t=time.time(), text=r.text)
+                return r.text
+        except requests.RequestException:
+            pass
+    return _SYS_CACHE["text"] or ENHANCE_SYSTEM
 
 
 def format_prompt(text, has_image):
@@ -223,7 +232,7 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=Non
         raise RuntimeError("OPENROUTER_API_KEY not set")
     image_rule = ("<Picture 1> is the attached image and the first frame. Describe its subject, look and setting "
                   "faithfully and continue the motion from it." if image_name else "Invent concrete details for subject, setting and lighting.")
-    sys_p = (system.strip() + ENHANCE_CONTRACT) if (system and system.strip()) else ENHANCE_SYSTEM
+    sys_p = (system.strip() + ENHANCE_CONTRACT) if (system and system.strip()) else default_enhance_system()
     sys_p = sys_p.replace("{image_rule}", image_rule).replace("{seconds}", str(round(seconds)))
     if isinstance(models, str):
         models = [m.strip() for m in models.split(",") if m.strip()]

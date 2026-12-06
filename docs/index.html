@@ -204,12 +204,12 @@ $("openSettings").onclick = openSettings;
 $("saveSettings").onclick = () => { store.set("rp_key", $("apiKey").value.trim()); store.set("rp_ep", $("endpointId").value.trim()); store.set("rw_model", $("rwModel").value.trim()); store.set("rw_system", $("rwSystem").value.trim()); store.set("or_key", $("orKey").value.trim()); $("settings").close(); loadBalance(); };
 // default rewriter instructions come straight from the worker source on GitHub (no GPU needed)
 async function defaultRwSystem(fresh) {
-  try { const c = JSON.parse(store.get("rw_default", "null")); if (!fresh && c && Date.now() - c.at < 3600e3) return c.text; } catch {}
-  const t = await (await fetch("https://raw.githubusercontent.com/IshaanGubbala/h3-video-worker/main/worker/handler.py", { cache: "no-store" })).text();
-  const m = t.match(/ENHANCE_SYSTEM = """([\s\S]*?)"""/);
-  if (!m) throw new Error("default instructions not found");
-  store.set("rw_default", JSON.stringify({ at: Date.now(), text: m[1] }));
-  return m[1];
+  try { const c = JSON.parse(store.get("rw_default", "null")); if (!fresh && c && Date.now() - c.at < 300e3) return c.text; } catch {}
+  const r = await fetch("https://raw.githubusercontent.com/IshaanGubbala/h3-video-worker/main/prompts/rewriter.txt", { cache: "no-store" });
+  const t = await r.text();
+  if (!r.ok || !t.includes("{image_rule}")) throw new Error("default instructions not found");
+  store.set("rw_default", JSON.stringify({ at: Date.now(), text: t }));
+  return t;
 }
 $("rwLoadDefault").onclick = async () => { try { $("rwSystem").value = await defaultRwSystem(true); } catch (e) { alert("Couldn't load default: " + e.message); } };
 

@@ -14,6 +14,7 @@ RUN git clone --depth 1 --branch ${COMFYUI_VERSION} https://github.com/comfyanon
     && pip install runpod requests websocket-client
 
 COPY worker/extra_model_paths.yaml /comfyui/extra_model_paths.yaml
+COPY prompts/rewriter.txt /rewriter.txt
 COPY worker/handler.py /handler.py
 
 CMD ["python", "-u", "/handler.py"]
