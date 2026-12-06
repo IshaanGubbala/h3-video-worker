@@ -105,7 +105,7 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
     </div>
     <div style="margin-top:14px">
       <label class="lbl">Length: <b id="secLbl">5</b> s</label>
-      <input type="range" id="seconds" min="2" max="10" step="1" value="5">
+      <input type="range" id="seconds" min="2" max="15" step="1" value="5">
     </div>
     <details style="margin-top:8px"><summary>Advanced</summary>
       <div class="row" style="margin-top:10px">
@@ -134,6 +134,7 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
       <button class="ghost" id="share">Save / Share</button>
       <button class="ghost" id="reuseSeed">Reuse seed</button>
     </div>
+    <button class="ghost" id="extend" style="width:100%;margin-top:8px">Continue from last frame</button>
     <div class="small" id="meta" style="margin-top:6px"></div>
     <details id="usedBox" class="hidden" style="margin-top:8px"><summary class="small">Prompt sent to H3</summary>
       <pre id="usedPrompt" class="small" style="white-space:pre-wrap;word-break:break-word;margin:8px 0"></pre>
@@ -343,6 +344,21 @@ $("file").onchange = async e => {
   c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
   imgW = c.width; imgH = c.height; imageDataUrl = c.toDataURL("image/jpeg", 0.9);
   $("preview").src = imageDataUrl; $("preview").classList.remove("hidden"); $("dropText").classList.add("hidden"); $("clearImg").classList.remove("hidden");
+};
+// chain clips past H3's 15 s limit: the last frame of the shown clip becomes the next start image
+$("extend").onclick = async () => {
+  const v = $("result");
+  try {
+    if (!v.duration) await new Promise((res, rej) => { v.onloadedmetadata = res; v.onerror = rej; });
+    v.pause();
+    await new Promise(res => { v.onseeked = res; v.currentTime = Math.max(0, v.duration - 0.05); });
+    const c = document.createElement("canvas"); c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext("2d").drawImage(v, 0, 0);
+    imgW = c.width; imgH = c.height; imageDataUrl = c.toDataURL("image/jpeg", 0.92);
+    $("preview").src = imageDataUrl; $("preview").classList.remove("hidden"); $("dropText").classList.add("hidden"); $("clearImg").classList.remove("hidden");
+    $("prompt").placeholder = "What happens next? (continues from the last frame)"; $("prompt").select();
+    $("preview").scrollIntoView({ behavior: "smooth" }); prewarm();
+  } catch (e) { alert("Couldn't grab the last frame: " + e.message); }
 };
 $("clearImg").onclick = () => { imageDataUrl = null; $("file").value = ""; $("preview").classList.add("hidden"); $("dropText").classList.remove("hidden"); $("clearImg").classList.add("hidden"); };
 
