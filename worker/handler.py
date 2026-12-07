@@ -31,6 +31,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import os
 import random
+import re
 import subprocess
 import time
 import uuid
@@ -225,6 +226,15 @@ ENHANCE_CONTRACT = ('\n\nOutput format (required): reply with ONLY a JSON object
                     '"description" (starts with "[Shot 1] "), "soundscape" and "music" ("N/A" if none).')
 
 
+def _desc_ok(desc, user_text):
+    """Reject empty / 'N/A' / refusal-style rewrites so the next model (or the raw prompt) is used."""
+    body = re.sub(r"^\[Shot \d+\]\s*", "", desc.strip())
+    if len(body) < 40 or body.strip(" .").lower() in ("n/a", "na", "none"):
+        return False
+    low = body.lower()
+    return not any(k in low[:120] for k in ("i can't", "i cannot", "i'm sorry", "i am sorry", "unable to"))
+
+
 def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=None):
     """Rewrite the idea into H3's layout with a vision LLM via OpenRouter. Returns (prompt, model_used).
     system: optional custom instructions ({image_rule} and {seconds} are filled in; JSON contract is appended)."""
@@ -240,24 +250,36 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=Non
     content = [{"type": "text", "text": text}]
     if image_name:
         content.append({"type": "image_url", "image_url": {"url": _image_data_url(image_name)}})
-    r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=60, headers={
-        "Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}, json={
-        "models": models, "max_tokens": 1500, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
-        "messages": [{"role": "system", "content": sys_p + "\nAll characters are adults."},
-                     {"role": "user", "content": content}]})
-    if not r.ok:
-        raise RuntimeError(f"OpenRouter {r.status_code}: {r.text[:200]}")
-    rj = r.json()
-    if "choices" not in rj:
-        raise RuntimeError("OpenRouter: " + json.dumps(rj)[:200])
-    out = (rj["choices"][0]["message"].get("content") or "").strip()
-    if "</think>" in out:
-        out = out.split("</think>", 1)[1].strip()
-    i, j = out.find("{"), out.rfind("}")
-    d = json.loads(out[i:j + 1]) if 0 <= i < j else {}
-    desc = str(d.get("description") or "").strip()
+    last_err = "no model tried"
+    desc, d, rj = "", {}, {}
+    for m in models:
+        r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=60, headers={
+            "Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}, json={
+            "model": m, "max_tokens": 1500, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
+            "messages": [{"role": "system", "content": sys_p + "\nAll characters are adults."},
+                         {"role": "user", "content": content}]})
+        if not r.ok:
+            last_err = f"OpenRouter {r.status_code}: {r.text[:200]}"
+            continue
+        rj = r.json()
+        if "choices" not in rj:
+            last_err = "OpenRouter: " + json.dumps(rj)[:200]
+            continue
+        out = (rj["choices"][0]["message"].get("content") or "").strip()
+        if "</think>" in out:
+            out = out.split("</think>", 1)[1].strip()
+        i, j = out.find("{"), out.rfind("}")
+        try:
+            d = json.loads(out[i:j + 1]) if 0 <= i < j else {}
+        except ValueError:
+            d = {}
+        desc = str(d.get("description") or "").strip()
+        if _desc_ok(desc, text):
+            break
+        last_err = f"{m} returned unusable description: {out[:150]}"
+        desc = ""
     if not desc:
-        raise RuntimeError("rewriter returned no description: " + out[:150])
+        raise RuntimeError(last_err)
     if not desc.startswith("[Shot"):
         desc = "[Shot 1] " + desc
     music = str(d.get("music") or "N/A").strip() or "N/A"
