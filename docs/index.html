@@ -233,24 +233,31 @@ async function clientRewrite(text, image, seconds, seed) {
   const content = [{ type: "text", text }];
   if (image) content.push({ type: "image_url", image_url: { url: await smallJpeg(image) } });
   const models = (store.get("rw_model", "") || RW_MODELS.join(",")).split(",").map(x => x.trim()).filter(Boolean).slice(0, 3);
-  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 60000);
-  try {
-    const r = await fetch("https://openrouter.ai/api/v1/chat/completions", { method: "POST", signal: ctl.signal,
-      headers: { "Authorization": "Bearer " + store.get("or_key", ""), "Content-Type": "application/json" },
-      body: JSON.stringify({ models, max_tokens: 1500, response_format: { type: "json_object" }, temperature: 0.7, seed: seed > 0 ? seed % 2147483648 : undefined,
-        messages: [{ role: "system", content: sys + "\nAll characters are adults." }, { role: "user", content }] }) });
-    const j = await r.json();
-    if (!r.ok || !j.choices) throw new Error("OpenRouter " + r.status + ": " + JSON.stringify(j.error || j).slice(0, 160));
-    let out = (j.choices[0].message.content || "").trim();
-    if (out.includes("</think>")) out = out.split("</think>").pop().trim();
-    const d = JSON.parse(out.slice(out.indexOf("{"), out.lastIndexOf("}") + 1));
-    let desc = String(d.description || "").trim();
-    if (!desc) throw new Error("rewriter returned no description");
-    if (!desc.startsWith("[Shot")) desc = "[Shot 1] " + desc;
-    const snd = String(d.soundscape || "Natural ambient sound that matches the scene and the action.").trim();
-    const music = String(d.music || "N/A").trim() || "N/A";
-    return { prompt: `integrated_multimodal_description: ${desc}\n\noverall_soundscape: ${snd}\n\nnon_diegetic_music: ${music}`, model: j.model || models[0] };
-  } finally { clearTimeout(to); }
+  const descOk = d => { const b = d.replace(/^\[Shot \d+\]\s*/, "").trim(); return b.length >= 40 && !/^(n\/a|na|none)\.?$/i.test(b) && !/i can'?t|i cannot|i'?m sorry|i am sorry|unable to/i.test(b.slice(0, 120)); };
+  let lastErr = "no model tried";
+  for (const m of models) {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 60000);
+    try {
+      const r = await fetch("https://openrouter.ai/api/v1/chat/completions", { method: "POST", signal: ctl.signal,
+        headers: { "Authorization": "Bearer " + store.get("or_key", ""), "Content-Type": "application/json" },
+        body: JSON.stringify({ model: m, max_tokens: 1500, response_format: { type: "json_object" }, temperature: 0.7, seed: seed > 0 ? seed % 2147483648 : undefined,
+          messages: [{ role: "system", content: sys + "\nAll characters are adults." }, { role: "user", content }] }) });
+      const j = await r.json();
+      if (!r.ok || !j.choices) { lastErr = "OpenRouter " + r.status + ": " + JSON.stringify(j.error || j).slice(0, 160); continue; }
+      let out = (j.choices[0].message.content || "").trim();
+      if (out.includes("</think>")) out = out.split("</think>").pop().trim();
+      let d = {};
+      try { d = JSON.parse(out.slice(out.indexOf("{"), out.lastIndexOf("}") + 1)); } catch (e) {}
+      let desc = String(d.description || "").trim();
+      if (!descOk(desc)) { lastErr = m + " returned unusable description: " + out.slice(0, 100); continue; }
+      if (!desc.startsWith("[Shot")) desc = "[Shot 1] " + desc;
+      const snd = String(d.soundscape || "Natural ambient sound that matches the scene and the action.").trim();
+      const music = String(d.music || "N/A").trim() || "N/A";
+      return { prompt: `integrated_multimodal_description: ${desc}\n\noverall_soundscape: ${snd}\n\nnon_diegetic_music: ${music}`, model: j.model || m };
+    } catch (e) { lastErr = String(e.message || e); }
+    finally { clearTimeout(to); }
+  }
+  throw new Error(lastErr);
 }
 $("rwReset").onclick = () => { $("rwModel").value = ""; $("rwSystem").value = ""; };
 const rwOpts = () => { const o = {}; const m = store.get("rw_model", ""), sy = store.get("rw_system", ""); if (m) o.enhance_model = m; if (sy) o.enhance_system = sy; return o; };
