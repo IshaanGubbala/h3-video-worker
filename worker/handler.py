@@ -23,6 +23,7 @@ Input (job["input"]):
   workflow      dict  debug: run this ComfyUI API workflow and return its text/file outputs
 Env: COMFY_ARGS = extra ComfyUI CLI flags (space separated), e.g. "--fast"
 Env: H3_UNET, H3_CLIP, H3_VAE, H3_AUDIO_VAE = model filenames on the volume (required)
+Videos too big for one result come back as {"file", "parts", "size"}; fetch each with {"fetch": file, "part": i}.
 Output: {"video": <base64 mp4>, "mime": "video/mp4", "seed", "width", "height", "frames", "seconds_taken", "loras"}
 """
 import base64
@@ -32,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 import random
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -88,7 +90,37 @@ if HF_CACHE_REPO:
         print(f"HF_CACHE_REPO={HF_CACHE_REPO} not found in model cache; using network volume", flush=True)
 
 LORA_DIR = os.path.join(MODEL_ROOT, "loras")
-MAX_OUTPUT_B64 = 19 * 1024 * 1024
+# Runpod caps /run results (~10 MB). Bigger videos are saved on the network volume and fetched in parts.
+MAX_INLINE_B64 = 9 * 1024 * 1024
+PART_BYTES = 6 * 1024 * 1024
+BIG_DIR = "/runpod-volume/outputs"
+BIG_TTL = 24 * 3600
+
+
+def save_big(path, job_id):
+    """Keep an oversized video on the volume (pruned after BIG_TTL). Returns (file name, part count)."""
+    os.makedirs(BIG_DIR, exist_ok=True)
+    for f in os.listdir(BIG_DIR):
+        old = os.path.join(BIG_DIR, f)
+        try:
+            if time.time() - os.path.getmtime(old) > BIG_TTL:
+                os.remove(old)
+        except OSError:
+            pass
+    name = re.sub(r"[^A-Za-z0-9_-]", "", str(job_id))[:80] + os.path.splitext(path)[1]
+    dest = os.path.join(BIG_DIR, name)
+    shutil.copyfile(path, dest)
+    return name, -(-os.path.getsize(dest) // PART_BYTES)
+
+
+def read_part(name, part):
+    path = os.path.join(BIG_DIR, os.path.basename(str(name)))
+    if not os.path.isfile(path):
+        return {"error": "saved video not found (kept for 24 h)"}
+    with open(path, "rb") as f:
+        f.seek(max(0, int(part)) * PART_BYTES)
+        return {"data": base64.b64encode(f.read(PART_BYTES)).decode()}
+
 
 # Prefetch: read model files with big parallel sequential reads so they land in the page cache
 # before ComfyUI's mmap page-faults through them (network volume random reads are slow).
@@ -441,6 +473,8 @@ def handler(job):
     t0 = time.time()
     inp = job.get("input") or {}
     prompt = (inp.get("prompt") or "").strip()
+    if inp.get("fetch"):
+        return read_part(inp["fetch"], inp.get("part", 0))
     if inp.get("list_loras"):
         return {"loras": list_loras()}
     missing = [k for k, v in (("H3_UNET", UNET), ("H3_CLIP", CLIP), ("H3_VAE", VAE_VIDEO), ("H3_AUDIO_VAE", VAE_AUDIO)) if not v]
@@ -529,17 +563,19 @@ def handler(job):
         return {"error": "no video produced", "outputs": outputs, "log": log_tail(30)}
     v = videos[-1]
     path = os.path.join(COMFY_DIR, v.get("type", "output"), v.get("subfolder", ""), v["filename"])
-    with open(path, "rb") as f:
-        data = base64.b64encode(f.read()).decode()
-    os.remove(path)
+    if os.path.getsize(path) * 4 // 3 > MAX_INLINE_B64:
+        name, parts = save_big(path, job.get("id") or uuid.uuid4().hex)
+        payload = {"file": name, "parts": parts, "size": os.path.getsize(path)}
+    else:
+        with open(path, "rb") as f:
+            payload = {"video": base64.b64encode(f.read()).decode()}
+    os.remove(path)  # only after the video is safely in the payload or on the volume
     if image_name:
         try:
             os.remove(f"{COMFY_DIR}/input/{image_name}")
         except OSError:
             pass
-    if len(data) > MAX_OUTPUT_B64:
-        return {"error": f"video too large to return ({len(data)//1048576} MB base64); lower resolution or length"}
-    return {"video": data, "mime": "video/mp4", "seed": seed, "width": width, "height": height,
+    return {**payload, "mime": "video/mp4", "seed": seed, "width": width, "height": height,
             "frames": length, "seconds_taken": round(time.time() - t0, 1), "comfy_start": t_comfy,
             "prompt_used": prompt_used, "enhanced": enhanced, "enhance_seconds": t_enh, "enhance_error": enh_err, "enhance_model": enh_model,
             "timings": timings, "loras": list_loras()}
