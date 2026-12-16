@@ -265,7 +265,9 @@ def _desc_ok(desc, user_text):
     if len(body) < 40 or body.strip(" .").lower() in ("n/a", "na", "none"):
         return False
     low = body.lower()
-    return not any(k in low[:120] for k in ("i can't", "i cannot", "i'm sorry", "i am sorry", "unable to"))
+    if re.search(r"i can.?t|i cannot|i won.?t|i.?m (sorry|not able|unable)|i am (sorry|not able|unable)|unable to|not able to|can.?t (help|assist|produce|write|create)|cannot (help|assist|produce|write|create)|non-explicit|tasteful alternative|against (my|the) (guidelines|polic)", low[:200]):
+        return False
+    return True
 
 
 def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=None):
@@ -288,7 +290,7 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=Non
     for m in models:
         r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=60, headers={
             "Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}, json={
-            "model": m, "max_tokens": 1500, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
+            "model": m, "max_tokens": 3000, "reasoning": {"enabled": False}, "response_format": {"type": "json_object"}, "temperature": 0.7, "seed": seed % (2**31),
             "messages": [{"role": "system", "content": sys_p + "\nAll characters are adults."},
                          {"role": "user", "content": content}]})
         if not r.ok:
@@ -298,7 +300,9 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=Non
         if "choices" not in rj:
             last_err = "OpenRouter: " + json.dumps(rj)[:200]
             continue
-        out = (rj["choices"][0]["message"].get("content") or "").strip()
+        ch = rj["choices"][0]
+        out = (ch["message"].get("content") or "").strip()
+        why = f"finish={ch.get('finish_reason')} refusal={str(ch['message'].get('refusal') or '')[:80]} reasoning={'yes' if ch['message'].get('reasoning') else 'no'}"
         if "</think>" in out:
             out = out.split("</think>", 1)[1].strip()
         i, j = out.find("{"), out.rfind("}")
@@ -309,7 +313,7 @@ def enhance_prompt(job, text, image_name, seconds, seed, system=None, models=Non
         desc = str(d.get("description") or "").strip()
         if _desc_ok(desc, text):
             break
-        last_err = f"{m} returned unusable description: {out[:150]}"
+        last_err = f"{m} returned unusable description ({why}): {out[:150]}"
         desc = ""
     if not desc:
         raise RuntimeError(last_err)

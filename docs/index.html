@@ -266,14 +266,14 @@ async function clientRewrite(text, image, seconds, seed) {
   const content = [{ type: "text", text }];
   if (image) content.push({ type: "image_url", image_url: { url: await smallJpeg(image) } });
   const models = (store.get("rw_model", "") || RW_MODELS.join(",")).split(",").map(x => x.trim()).filter(Boolean).slice(0, 3);
-  const descOk = d => { const b = d.replace(/^\[Shot \d+\]\s*/, "").trim(); return b.length >= 40 && !/^(n\/a|na|none)\.?$/i.test(b) && !/i can'?t|i cannot|i'?m sorry|i am sorry|unable to/i.test(b.slice(0, 120)); };
+  const descOk = d => { const b = d.replace(/^\[Shot \d+\]\s*/, "").trim(); return b.length >= 40 && !/^(n\/a|na|none)\.?$/i.test(b) && !/i can.?t|i cannot|i won.?t|i.?m (sorry|not able|unable)|i am (sorry|not able|unable)|unable to|not able to|can.?t (help|assist|produce|write|create)|cannot (help|assist|produce|write|create)|non-explicit|tasteful alternative|against (my|the) (guidelines|polic)/i.test(b.slice(0, 200)); };
   let lastErr = "no model tried";
   for (const m of models) {
     const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 60000);
     try {
       const r = await fetch("https://openrouter.ai/api/v1/chat/completions", { method: "POST", signal: ctl.signal,
         headers: { "Authorization": "Bearer " + store.get("or_key", ""), "Content-Type": "application/json" },
-        body: JSON.stringify({ model: m, max_tokens: 1500, response_format: { type: "json_object" }, temperature: 0.7, seed: seed > 0 ? seed % 2147483648 : undefined,
+        body: JSON.stringify({ model: m, max_tokens: 3000, reasoning: { enabled: false }, response_format: { type: "json_object" }, temperature: 0.7, seed: seed > 0 ? seed % 2147483648 : undefined,
           messages: [{ role: "system", content: sys + "\nAll characters are adults." }, { role: "user", content }] }) });
       const j = await r.json();
       if (!r.ok || !j.choices) { lastErr = "OpenRouter " + r.status + ": " + JSON.stringify(j.error || j).slice(0, 160); continue; }
