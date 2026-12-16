@@ -172,6 +172,12 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
     <label class="lbl" for="sparse" style="margin-top:10px">Sparse attention (experimental): faster sampling, about 3x on 15 s 720p, about 1.3x on 5 s 480p. Compare the look against Off before keeping it.</label>
     <select id="sparse"><option value="">Off (dense attention)</option><option value="20">On (keep 20% of key blocks)</option></select>
   </details>
+  <details style="margin-top:12px"><summary>Recover a clip</summary>
+    <label class="lbl" for="recName" style="margin-top:10px">Large clips stay on the server for 24 h. Enter the file name (job id + .mp4) to download one.</label>
+    <input type="text" id="recName" autocomplete="off" placeholder="xxxxxxxx-xxxx-…-u1.mp4">
+    <button id="recGo" style="margin-top:8px">Download from server</button>
+    <p class="small" id="recOut"></p>
+  </details>
   <details style="margin-top:12px"><summary>Prompt rewriter</summary>
     <label class="lbl" for="orKey" style="margin-top:10px">OpenRouter key (optional): rewrite runs in this browser while the GPU starts</label>
     <input type="password" id="orKey" autocomplete="off" placeholder="sk-or-…">
@@ -202,6 +208,29 @@ const cfg = () => ({ key: store.get("rp_key", ""), ep: store.get("rp_ep", DEFAUL
 const api = (path, opts = {}) => fetch(`https://api.runpod.ai/v2/${cfg().ep}/${path}`, {
   ...opts, headers: { "Authorization": `Bearer ${cfg().key}`, "Content-Type": "application/json" }
 }).then(async r => { const t = await r.text(); let j; try { j = JSON.parse(t); } catch { j = { raw: t }; } if (!r.ok) throw new Error(`${r.status}: ${j.error || j.raw || t}`); return j; });
+
+$("recGo").onclick = async () => {
+  const name = $("recName").value.trim(), out = $("recOut");
+  if (!name || !cfg().key) { out.textContent = "Enter the file name (and save your API key first)."; return; }
+  $("recGo").disabled = true; const chunks = [];
+  try {
+    for (let i = 0; ; i++) {
+      out.textContent = `Downloading part ${i + 1}…`;
+      let j = await api("run", { method: "POST", body: JSON.stringify({ input: { fetch: name, part: i } }) });
+      const id = j.id;
+      do { await new Promise(z => setTimeout(z, 1500)); j = await api("status/" + id); } while (j.status === "IN_QUEUE" || j.status === "IN_PROGRESS");
+      if (j.status !== "COMPLETED" || j.output?.error) throw new Error(j.output?.error || j.error || j.status);
+      if (!j.output.data) break;
+      chunks.push(Uint8Array.from(atob(j.output.data), c => c.charCodeAt(0)));
+    }
+    if (!chunks.length) throw new Error("empty file");
+    const blob = new Blob(chunks, { type: "video/mp4" });
+    const o = { seed: "?", width: "", height: "", frames: "", seconds_taken: "?", prompt_used: "" };
+    showResult(blob, o); $("meta").textContent = "Recovered from server: " + name;
+    saveClip(blob, o, {}); out.textContent = "Done, shown below."; $("settings").close();
+  } catch (e) { out.textContent = "Failed: " + e.message; }
+  $("recGo").disabled = false;
+};
 
 // settings
 function openSettings() { $("apiKey").value = cfg().key; $("endpointId").value = cfg().ep; $("healthOut").textContent = ""; $("rwModel").value = store.get("rw_model", ""); $("rwSystem").value = store.get("rw_system", ""); $("orKey").value = store.get("or_key", ""); $("sparse").value = store.get("sparse", ""); $("settings").showModal(); }
