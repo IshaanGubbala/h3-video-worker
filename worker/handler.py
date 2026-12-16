@@ -11,6 +11,7 @@ Input (job["input"]):
   shift_audio   float default 3
   lora          str   optional filename in /runpod-volume/models/loras ("" or omitted = none)
   lora_strength float default 1.0
+  sparse        float optional Spark-Attn keep_percent (e.g. 20; 0/omitted = dense attention), sparse_min_tokens int (default 12288)
   cache         float default 0 (off): EasyCache reuse threshold, e.g. 0.2; skips near-duplicate denoise steps
   list_loras    bool  if true, only return {"loras": [...]}
   warmup        bool  if true, start ComfyUI and run a tiny 1-step clip so models sit in VRAM
@@ -346,7 +347,7 @@ def frame_count(seconds):
 
 
 def build_workflow(prompt, image_name, width, height, length, seed, steps, shift_v, shift_a,
-                   lora=None, lora_strength=1.0, cache=0.0):
+                   lora=None, lora_strength=1.0, cache=0.0, sparse=0.0, sparse_min_tokens=12288):
     wf = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET, "weight_dtype": "default"}},
         "2": {"class_type": "MiniMaxH3SigmaShift", "inputs": {"model": ["1", 0], "shift_video": shift_v, "shift_audio": shift_a}},
@@ -377,6 +378,15 @@ def build_workflow(prompt, image_name, width, height, length, seed, steps, shift
             "model": ["2", 0], "reuse_threshold": float(cache), "start_percent": 0.15, "end_percent": 0.95, "verbose": False}}
         wf["10"]["inputs"]["model"] = ["18", 0]
         wf["11"]["inputs"]["model"] = ["18", 0]
+    if sparse and sparse > 0:
+        # Spark-Attn block-sparse attention (ComfyUI >= 0.48): keep `sparse` % of key blocks exact; faster on long/large clips
+        src = wf["10"]["inputs"]["model"]
+        wf["19"] = {"class_type": "BlockSparseAttention", "inputs": {
+            "model": src, "selection": "spark-attn", "selection.keep_percent": float(sparse),
+            "start_percent": 0.0, "end_percent": 1.0, "dense_blocks": "", "min_tokens": int(sparse_min_tokens),
+            "extra_tokens": 256, "sink_conditioning": "exact_kv_and_rows", "verbose": True}}
+        wf["10"]["inputs"]["model"] = ["19", 0]
+        wf["11"]["inputs"]["model"] = ["19", 0]
     if image_name:
         wf["6"] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
         wf["7"]["inputs"]["first_frame"] = ["6", 0]
@@ -555,7 +565,8 @@ def handler(job):
     wf = build_workflow(prompt_used, image_name, width, height, length, seed, steps,
                         float(inp.get("shift_video", 12)), float(inp.get("shift_audio", 3)),
                         lora=(inp.get("lora") or None), lora_strength=float(inp.get("lora_strength", 1.0)),
-                        cache=float(inp.get("cache", 0) or 0))
+                        cache=float(inp.get("cache", 0) or 0),
+                        sparse=float(inp.get("sparse", 0) or 0), sparse_min_tokens=int(inp.get("sparse_min_tokens", 12288) or 12288))
     outputs, timings, _ = run_prompt(job, wf)
     MODELS_WARM = True
     videos = [o for o in outputs if o["filename"].lower().endswith((".mp4", ".webm", ".mkv", ".mov"))]

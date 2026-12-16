@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 
-ARG COMFYUI_VERSION=v0.47.0
+ARG COMFYUI_VERSION=v0.48.2
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 CC=gcc TRITON_CACHE_DIR=/runpod-volume/cache/triton
 
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates libgl1 libglib2.0-0 gcc g++ libc6-dev \
