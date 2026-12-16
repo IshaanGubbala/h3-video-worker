@@ -366,7 +366,7 @@ def build_workflow(prompt, image_name, width, height, length, seed, steps, shift
         "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}},
         "14": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["12", 0], "vae": ["5", 0]}},
         "15": {"class_type": "CreateVideo", "inputs": {"images": ["13", 0], "audio": ["14", 0], "fps": 24.0}},
-        "16": {"class_type": "SaveVideo", "inputs": {"video": ["15", 0], "filename_prefix": "h3/out", "format": "mp4"}},
+        "16": {"class_type": "SaveVideo", "inputs": {"video": ["15", 0], "filename_prefix": "h3/out_" + uuid.uuid4().hex[:8], "format": "mp4"}},
     }
     if lora:
         wf["17"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
