@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e0f12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="robots" content="noindex">
+<title>Image Edit</title>
+<style>
+:root{--bg:#0e0f12;--card:#17191e;--line:#2a2d35;--text:#eceef2;--mute:#9095a1;--acc:#7c9cff;--acc2:#5b7cff;--err:#ff6b6b;--ok:#4ad295}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+main{max-width:560px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 12px) 16px calc(env(safe-area-inset-bottom) + 24px)}
+header{display:flex;align-items:center;gap:8px;margin-bottom:14px}
+h1{font-size:20px;margin:0;font-weight:650;letter-spacing:-.01em;margin-right:auto}
+a.ghost{text-decoration:none;display:inline-flex;align-items:center}
+.iconbtn{background:none;border:1px solid var(--line);color:var(--text);border-radius:12px;width:42px;height:42px;font-size:19px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:12px}
+label.lbl{display:block;font-size:13px;color:var(--mute);margin:0 0 6px}
+textarea,input[type=text],input[type=password],input[type=number],select{width:100%;background:#0f1115;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px;font-size:16px;font-family:inherit}
+textarea{min-height:110px;resize:vertical}
+.drop{position:relative;display:flex;align-items:center;justify-content:center;min-height:150px;border:1.5px dashed var(--line);border-radius:14px;overflow:hidden;color:var(--mute);text-align:center;padding:12px}
+.drop input{position:absolute;inset:0;opacity:0}
+.srcs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+.srcs .item{position:relative}
+.srcs img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px;display:block;background:#000}
+.x{position:absolute;top:4px;right:4px;width:26px;height:26px;border-radius:13px;border:0;background:rgba(0,0,0,.65);color:#fff;font-size:15px;line-height:26px;padding:0}
+.row{display:flex;gap:10px}
+.row>*{flex:1}
+.seg{display:flex;background:#0f1115;border:1px solid var(--line);border-radius:12px;padding:3px}
+.seg button{flex:1;background:none;border:0;color:var(--mute);padding:9px 4px;border-radius:9px;font-size:14px}
+.seg button.on{background:var(--line);color:var(--text)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.chip{background:#0f1115;border:1px solid var(--line);color:var(--text);border-radius:999px;padding:6px 12px;font-size:13px}
+.primary{width:100%;padding:16px;border:0;border-radius:14px;background:linear-gradient(180deg,var(--acc),var(--acc2));color:#fff;font-size:17px;font-weight:650}
+.primary:disabled{opacity:.5}
+.ghost{background:none;border:1px solid var(--line);color:var(--text);padding:10px 14px;border-radius:12px;font-size:15px}
+.status{font-size:14px;color:var(--mute)}
+.bar{height:6px;background:#0f1115;border-radius:6px;overflow:hidden;margin:10px 0 4px}
+.bar i{display:block;height:100%;width:100%;background:var(--acc);transform:scaleX(0);transform-origin:left;transition:transform .4s}
+.err{color:var(--err);white-space:pre-wrap;font-size:14px}
+.small{font-size:12px;color:var(--mute)}
+.results{display:grid;grid-template-columns:1fr;gap:10px}
+.results.multi{grid-template-columns:1fr 1fr}
+.results img{width:100%;border-radius:12px;display:block;background:#000;cursor:pointer}
+.hist{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.hist .item{position:relative}
+.hist img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px;background:#000;display:block;cursor:pointer}
+dialog{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:18px;width:min(520px,calc(100% - 24px));padding:18px}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+#big img{width:100%;border-radius:12px;display:block}
+.hidden{display:none!important}
+details summary{color:var(--mute);font-size:14px;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Image Edit</h1>
+    <a class="ghost" href="./">Video</a>
+    <button class="iconbtn" id="openSettings" aria-label="Settings">⚙︎</button>
+  </header>
+
+  <div class="card">
+    <label class="lbl">Source image (optional; empty = text-to-image). Add up to 3 to combine them.</label>
+    <div class="drop"><span>Tap to choose or take a photo</span><input type="file" id="file" accept="image/*" multiple></div>
+    <div class="srcs" id="srcs"></div>
+  </div>
+
+  <div class="card">
+    <label class="lbl" for="prompt">What to change</label>
+    <div class="chips" id="chips"></div>
+    <textarea id="prompt" placeholder="Describe the result. Keep the same face, hair, pose and background unless you want them changed."></textarea>
+    <div class="row" style="margin-top:8px">
+      <button class="ghost" id="savePreset">Save as preset</button>
+      <button class="ghost" id="clearPrompt">Clear</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label class="lbl">Images per run</label>
+    <div class="seg" id="count"><button data-v="1" class="on">1</button><button data-v="2">2</button><button data-v="4">4</button></div>
+    <details style="margin-top:10px"><summary>Advanced</summary>
+      <div class="row" style="margin-top:10px">
+        <div><label class="lbl">Seed (-1 = random)</label><input type="number" id="seed" value="-1" inputmode="numeric"></div>
+        <div><label class="lbl">Format</label><select id="fmt"><option value="jpeg">JPEG</option><option value="png">PNG</option></select></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div><label class="lbl">Width (no source)</label><input type="number" id="w" value="1024" step="16" inputmode="numeric"></div>
+        <div><label class="lbl">Height (no source)</label><input type="number" id="h" value="1024" step="16" inputmode="numeric"></div>
+      </div>
+    </details>
+  </div>
+
+  <button class="primary" id="go">Generate</button>
+
+  <div class="card hidden" id="jobCard" style="margin-top:12px">
+    <div class="status" id="status">Submitting…</div>
+    <div class="bar"><i id="barFill"></i></div>
+    <div class="row" style="align-items:center"><span class="small" id="elapsed"></span><button class="ghost" id="cancel" style="flex:0">Cancel</button></div>
+    <div class="err" id="error"></div>
+  </div>
+
+  <div class="card hidden" id="resultCard">
+    <div class="results" id="results"></div>
+    <div class="small" id="meta" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card hidden" id="histCard">
+    <button class="ghost" id="histToggle" style="width:100%">Show history</button>
+    <div id="histBody" class="hidden" style="margin-top:10px">
+      <div class="hist" id="hist"></div>
+      <div style="display:flex;align-items:center;gap:10px;margin-top:10px">
+        <span class="small" id="histInfo" style="flex:1"></span>
+        <button class="ghost" id="histClear">Clear all</button>
+      </div>
+    </div>
+  </div>
+
+  <p class="small">First run after idle starts a GPU and fetches the model (1–3 minutes). After that, each image takes about 10 seconds. You only pay while it runs.</p>
+</main>
+
+<dialog id="big"><img id="bigImg" alt=""><div class="row" style="margin-top:10px">
+  <button class="ghost" id="bigSave">Save / Share</button>
+  <button class="ghost" id="bigUse">Use as source</button>
+  <button class="ghost" id="bigClose">Close</button></div>
+  <div class="small" id="bigMeta" style="margin-top:8px"></div></dialog>
+
+<dialog id="settings">
+  <h3 style="margin-top:0">Settings</h3>
+  <label class="lbl" for="endpointId">Edit endpoint ID</label>
+  <input type="text" id="endpointId" autocomplete="off" placeholder="e.g. abc123xyz">
+  <p class="small">The Runpod API key is shared with the video page (Settings there). Stored only in this browser.</p>
+  <label class="lbl" for="myPresets" style="margin-top:10px">My presets: one per line, <code>label :: prompt</code></label>
+  <textarea id="myPresets" style="min-height:140px;font-size:13px" placeholder="Red dress :: Change her outfit to a red dress. Keep the same face, hair, pose and background."></textarea>
+  <div class="row" style="margin-top:16px">
+    <button class="ghost" id="health">Check endpoint</button>
+    <button class="primary" id="saveSettings" style="padding:12px">Save</button>
+  </div>
+  <p class="small" id="healthOut"></p>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const DEFAULT_ENDPOINT = "";
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+  del(k) { try { localStorage.removeItem(k); } catch {} }
+};
+const cfg = () => ({ key: store.get("rp_key", ""), ep: store.get("edit_ep", DEFAULT_ENDPOINT) });
+const api = (path, opts = {}) => fetch(`https://api.runpod.ai/v2/${cfg().ep}/${path}`, {
+  ...opts, headers: { "Content-Type": "application/json", "Authorization": `Bearer ${cfg().key}`, ...(opts.headers || {}) }
+});
+
+// ---------- presets ----------
+const BUILTIN = [
+  ["Remove background", "Remove the background and replace it with a plain white studio backdrop. Keep the subject exactly the same."],
+  ["Red outfit", "Change her outfit to a red dress. Keep the same face, hair, pose and background."],
+  ["Sunset light", "Relight the scene with warm golden sunset light from the left. Keep everything else unchanged."],
+  ["Black & white", "Convert the photo to a high-contrast black and white film photograph. Keep everything else unchanged."]
+];
+function userPresets() {
+  return (store.get("edit_presets", "") || "").split("\n").map(l => l.trim()).filter(Boolean).map(l => {
+    const i = l.indexOf("::"); return i < 0 ? [l.slice(0, 24), l] : [l.slice(0, i).trim(), l.slice(i + 2).trim()];
+  }).filter(p => p[0] && p[1]);
+}
+function renderChips() {
+  $("chips").innerHTML = "";
+  [...userPresets(), ...BUILTIN].forEach(([label, text]) => {
+    const b = document.createElement("button"); b.className = "chip"; b.textContent = label;
+    b.onclick = () => { $("prompt").value = text; store.set("edit_prompt", text); };
+    $("chips").appendChild(b);
+  });
+}
+$("savePreset").onclick = () => {
+  const t = $("prompt").value.trim(); if (!t) return;
+  const label = (prompt("Preset name?", t.slice(0, 20)) || "").trim(); if (!label) return;
+  const cur = store.get("edit_presets", ""); store.set("edit_presets", (cur ? cur + "\n" : "") + label + " :: " + t); renderChips();
+};
+$("clearPrompt").onclick = () => { $("prompt").value = ""; store.set("edit_prompt", ""); };
+$("prompt").value = store.get("edit_prompt", "");
+$("prompt").oninput = () => store.set("edit_prompt", $("prompt").value);
+renderChips();
+
+// ---------- source images ----------
+let sources = []; // data URLs (JPEG, longest side <= 1536)
+async function toDataUrl(blobOrFile) {
+  const bmp = await createImageBitmap(blobOrFile, { imageOrientation: "from-image" });
+  const s = Math.min(1, 1536 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas"); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.92);
+}
+function renderSources() {
+  $("srcs").innerHTML = "";
+  sources.forEach((u, i) => {
+    const d = document.createElement("div"); d.className = "item";
+    d.innerHTML = `<img src="${u}" alt=""><button class="x" aria-label="Remove">✕</button>`;
+    d.querySelector(".x").onclick = () => { sources.splice(i, 1); renderSources(); };
+    $("srcs").appendChild(d);
+  });
+}
+$("file").onchange = async e => {
+  prewarm();
+  for (const f of [...e.target.files]) { if (sources.length < 3) sources.push(await toDataUrl(f)); }
+  e.target.value = ""; renderSources();
+};
+
+// ---------- prewarm ----------
+function prewarm() {
+  const { key, ep } = cfg();
+  if (!key || !ep || $("go").disabled) return;
+  const last = +store.get("edit_warmAt", 0);
+  if (Date.now() - last < 90000) return;
+  store.set("edit_warmAt", String(Date.now()));
+  api("run", { method: "POST", body: JSON.stringify({ input: { ping: true } }) }).catch(() => {});
+}
+$("prompt").addEventListener("focus", prewarm);
+
+// ---------- count seg ----------
+document.querySelectorAll("#count button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#count button").forEach(x => x.classList.toggle("on", x === b)); store.set("edit_count", b.dataset.v);
+});
+const savedCount = store.get("edit_count", "1");
+document.querySelectorAll("#count button").forEach(x => x.classList.toggle("on", x.dataset.v === savedCount));
+$("fmt").value = store.get("edit_fmt", "jpeg"); $("fmt").onchange = () => store.set("edit_fmt", $("fmt").value);
+
+// ---------- job ----------
+let pollTimer = null, tickTimer = null, jobId = null;
+function setStatus(t, pct) { $("status").textContent = t; if (pct != null) $("barFill").style.transform = `scaleX(${Math.max(2, Math.min(100, pct)) / 100})`; }
+function stopTimers() { clearInterval(pollTimer); clearInterval(tickTimer); pollTimer = tickTimer = null; }
+function fail(msg) { stopTimers(); $("go").disabled = false; setStatus("Failed", 0); $("error").textContent = msg; }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+$("go").onclick = async () => {
+  const { key, ep } = cfg();
+  if (!key) { alert("Add your Runpod API key in the video page's Settings first."); return; }
+  if (!ep) { $("settings").showModal(); return; }
+  const prompt = $("prompt").value.trim();
+  if (!prompt) { $("prompt").focus(); return; }
+  const input = { prompt, count: +document.querySelector("#count .on").dataset.v, format: $("fmt").value };
+  const sd = parseInt($("seed").value, 10); input.seed = Number.isFinite(sd) ? sd : -1;
+  if (sources.length) { input.images = sources.map(u => u.split(",")[1]); }
+  else { input.width = +$("w").value || 1024; input.height = +$("h").value || 1024; }
+  $("go").disabled = true; $("error").textContent = ""; $("jobCard").classList.remove("hidden"); setStatus("Submitting…", 3);
+  let r;
+  try { r = await api("run", { method: "POST", body: JSON.stringify({ input }) }); } catch (e) { return fail("Network error: " + e.message); }
+  if (!r.ok) return fail(`Submit failed (${r.status}): ` + (await r.text()).slice(0, 300));
+  const j = await r.json(); jobId = j.id; const t0 = Date.now();
+  tickTimer = setInterval(() => { $("elapsed").textContent = Math.round((Date.now() - t0) / 1000) + " s"; }, 500);
+  pollTimer = setInterval(async () => {
+    try {
+      const s = await (await api("status/" + jobId)).json();
+      if (s.status === "IN_QUEUE") setStatus("Waiting for a GPU (cold start can take a few minutes)…", 10);
+      else if (s.status === "IN_PROGRESS") setStatus("Editing…", 60);
+      else if (s.status === "COMPLETED") {
+        stopTimers();
+        if (!s.output || s.output.error) return fail((s.output && s.output.error) || "Empty result");
+        setStatus("Done", 100); $("go").disabled = false; await show(s.output, prompt);
+      } else if (s.status === "FAILED" || s.status === "CANCELLED" || s.status === "TIMED_OUT") fail(`${s.status}: ${s.error || ""}`.slice(0, 400));
+    } catch {}
+  }, 2000);
+};
+$("cancel").onclick = async () => { if (!jobId) return; try { await api("cancel/" + jobId, { method: "POST" }); } catch {} stopTimers(); $("go").disabled = false; setStatus("Cancelled", 0); };
+
+// ---------- results ----------
+const b64blob = (b64, mime) => { const bin = atob(b64), a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return new Blob([a], { type: mime }); };
+let current = null;
+async function show(out, prompt) {
+  $("resultCard").classList.remove("hidden");
+  const box = $("results"); box.innerHTML = ""; box.classList.toggle("multi", out.images.length > 1);
+  for (let i = 0; i < out.images.length; i++) {
+    const blob = b64blob(out.images[i], out.mime), url = URL.createObjectURL(blob);
+    const im = document.createElement("img"); im.src = url; im.onclick = () => openBig(blob, { seed: out.seeds[i], prompt });
+    box.appendChild(im);
+    await saveItem(blob, { seed: out.seeds[i], prompt, w: out.width, h: out.height });
+  }
+  const tm = out.timings || {};
+  $("meta").textContent = `${out.width}×${out.height} · seeds ${out.seeds.join(", ")} · ${(tm.per_image || []).join(" s, ")} s each`;
+  renderHist();
+}
+function openBig(blob, meta) {
+  current = { blob, meta }; $("bigImg").src = URL.createObjectURL(blob);
+  $("bigMeta").textContent = `seed ${meta.seed} · ${meta.prompt || ""}`.slice(0, 300); $("big").showModal();
+}
+$("bigClose").onclick = () => $("big").close();
+$("bigUse").onclick = async () => {
+  if (!current) return; if (sources.length >= 3) sources.shift();
+  sources.push(await toDataUrl(current.blob)); renderSources(); $("big").close(); $("srcs").scrollIntoView({ behavior: "smooth" });
+};
+$("bigSave").onclick = async () => {
+  if (!current) return; const ext = current.blob.type.includes("png") ? "png" : "jpg";
+  const file = new File([current.blob], `edit-${current.meta.seed}.${ext}`, { type: current.blob.type });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch {} }
+  const a = document.createElement("a"); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+};
+
+// ---------- history (IndexedDB) ----------
+const MAX_HIST = 80;
+const dbp = new Promise((res, rej) => {
+  const r = indexedDB.open("edit_hist", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("items", { keyPath: "id", autoIncrement: true });
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+const tx = async (mode, fn) => { const db = await dbp; return new Promise((res, rej) => { const t = db.transaction("items", mode), s = t.objectStore("items"), r = fn(s); t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); }); };
+async function saveItem(blob, meta) {
+  try {
+    await tx("readwrite", s => s.add({ blob, when: Date.now(), ...meta }));
+    const all = await tx("readonly", s => s.getAllKeys());
+    if (all.length > MAX_HIST) for (const k of all.slice(0, all.length - MAX_HIST)) await tx("readwrite", s => s.delete(k));
+  } catch {}
+}
+async function renderHist() {
+  let items = []; try { items = await tx("readonly", s => s.getAll()); } catch {}
+  $("histCard").classList.toggle("hidden", !items.length);
+  $("histInfo").textContent = items.length + " saved on this device";
+  const box = $("hist"); box.innerHTML = "";
+  items.slice().reverse().forEach(it => {
+    const d = document.createElement("div"); d.className = "item";
+    d.innerHTML = `<img alt=""><button class="x" aria-label="Delete">✕</button>`;
+    const img = d.querySelector("img"); img.src = URL.createObjectURL(it.blob);
+    img.onclick = () => openBig(it.blob, { seed: it.seed, prompt: it.prompt });
+    d.querySelector(".x").onclick = async () => { await tx("readwrite", s => s.delete(it.id)); renderHist(); };
+    box.appendChild(d);
+  });
+}
+$("histToggle").onclick = () => { const h = $("histBody").classList.toggle("hidden"); $("histToggle").textContent = h ? "Show history" : "Hide history"; };
+$("histClear").onclick = async () => { if (confirm("Delete all saved images?")) { await tx("readwrite", s => s.clear()); renderHist(); } };
+renderHist();
+
+// ---------- settings ----------
+$("openSettings").onclick = () => { $("endpointId").value = cfg().ep; $("myPresets").value = store.get("edit_presets", ""); $("healthOut").textContent = ""; $("settings").showModal(); };
+$("saveSettings").onclick = () => { store.set("edit_ep", $("endpointId").value.trim()); store.set("edit_presets", $("myPresets").value); renderChips(); $("settings").close(); };
+$("health").onclick = async () => {
+  store.set("edit_ep", $("endpointId").value.trim()); $("healthOut").textContent = "Checking…";
+  try { const r = await api("health"); const j = await r.json(); $("healthOut").textContent = r.ok ? `Workers: ${JSON.stringify(j.workers)} · queue: ${JSON.stringify(j.jobs)}` : `Error ${r.status}`; }
+  catch (e) { $("healthOut").textContent = "Network error: " + e.message; }
+};
+</script>
+</body>
+</html>

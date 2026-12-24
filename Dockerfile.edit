@@ -1,0 +1,15 @@
+FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404
+
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 HF_HUB_ENABLE_HF_TRANSFER=1
+
+RUN pip install runpod "transformers>=5.17" accelerate safetensors sentencepiece peft huggingface_hub hf_transfer pillow
+
+# The image pipeline is only in diffusers main for now; record the commit that was built.
+RUN git clone --depth 1 https://github.com/huggingface/diffusers /tmp/diffusers \
+    && git -C /tmp/diffusers rev-parse HEAD > /DIFFUSERS_SHA \
+    && pip install /tmp/diffusers && rm -rf /tmp/diffusers
+
+COPY edit-worker/handler.py /handler.py
+
+LABEL org.opencontainers.image.source="https://github.com/ishaangubbala/h3-video-worker"
+CMD ["python", "-u", "/handler.py"]
