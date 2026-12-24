@@ -2,7 +2,9 @@ FROM runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 HF_HUB_ENABLE_HF_TRANSFER=1
 
-RUN pip install runpod "transformers>=5.17" accelerate safetensors sentencepiece peft huggingface_hub hf_transfer pillow
+# A newer runpod release needs a newer cryptography than the distro-packaged one in the base image.
+RUN pip install --ignore-installed cryptography requests \
+    && pip install runpod "transformers>=5.17" accelerate safetensors sentencepiece peft huggingface_hub hf_transfer pillow
 
 # The image pipeline is only in diffusers main for now; record the commit that was built.
 RUN git clone --depth 1 https://github.com/huggingface/diffusers /tmp/diffusers \
