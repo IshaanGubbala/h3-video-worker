@@ -107,7 +107,14 @@ def handler(job):
         return {"error": f"could not read image: {e}"}
 
     if images:
-        width, height = fit_size(*images[0].size)
+        # The pipeline needs every reference at its working size; a source that is
+        # smaller or larger than the output is scrambled otherwise.
+        sized = []
+        for im in images:
+            sw, sh = fit_size(*im.size)
+            sized.append(im if im.size == (sw, sh) else im.resize((sw, sh), Image.LANCZOS))
+        images = sized
+        width, height = images[0].size
     else:
         width = max(256, min(MAX_SIDE, int(inp.get("width") or 1024) // 16 * 16))
         height = max(256, min(MAX_SIDE, int(inp.get("height") or 1024) // 16 * 16))
