@@ -137,9 +137,11 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
 
 <dialog id="settings">
   <h3 style="margin-top:0">Settings</h3>
-  <label class="lbl" for="endpointId">Edit endpoint ID</label>
+  <label class="lbl" for="apiKey">Runpod API key (same one as the video page)</label>
+  <input type="password" id="apiKey" autocomplete="off" placeholder="rpa_…">
+  <label class="lbl" for="endpointId" style="margin-top:10px">Edit endpoint ID</label>
   <input type="text" id="endpointId" autocomplete="off" placeholder="e.g. abc123xyz">
-  <p class="small">The Runpod API key is shared with the video page (Settings there). Stored only in this browser.</p>
+  <p class="small">Both keys are shared with the video page (same browser storage). Stored only in this browser.</p>
   <label class="lbl" for="myPresets" style="margin-top:10px">My presets: one per line, <code>label :: prompt</code></label>
   <textarea id="myPresets" style="min-height:140px;font-size:13px" placeholder="Red dress :: Change her outfit to a red dress. Keep the same face, hair, pose and background."></textarea>
   <details style="margin-top:12px"><summary>Prompt rewriter</summary>
@@ -328,7 +330,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 $("go").onclick = async () => {
   const { key, ep } = cfg();
-  if (!key) { alert("Add your Runpod API key in the video page's Settings first."); return; }
+  if (!key) { alert("Add your Runpod API key in Settings first."); return; }
   if (!ep) { $("settings").showModal(); return; }
   if (!$("prompt").value.trim()) { $("prompt").focus(); return; }
   prewarm();
@@ -425,8 +427,8 @@ $("histClear").onclick = async () => { if (confirm("Delete all saved images?")) 
 renderHist();
 
 // ---------- settings ----------
-$("openSettings").onclick = () => { $("orKey").value = store.get("or_key", ""); $("rwModel").value = store.get("edit_rw_model", ""); $("rwSystem").value = store.get("edit_rw_system", ""); $("endpointId").value = cfg().ep; $("myPresets").value = store.get("edit_presets", ""); $("healthOut").textContent = ""; $("settings").showModal(); };
-$("saveSettings").onclick = () => { store.set("or_key", $("orKey").value.trim()); store.set("edit_rw_model", $("rwModel").value.trim()); store.set("edit_rw_system", $("rwSystem").value.trim()); store.set("edit_ep", $("endpointId").value.trim()); store.set("edit_presets", $("myPresets").value); renderChips(); $("settings").close(); };
+$("openSettings").onclick = () => { $("apiKey").value = store.get("rp_key", ""); $("orKey").value = store.get("or_key", ""); $("rwModel").value = store.get("edit_rw_model", ""); $("rwSystem").value = store.get("edit_rw_system", ""); $("endpointId").value = cfg().ep; $("myPresets").value = store.get("edit_presets", ""); $("healthOut").textContent = ""; $("settings").showModal(); };
+$("saveSettings").onclick = () => { store.set("rp_key", $("apiKey").value.trim()); store.set("or_key", $("orKey").value.trim()); store.set("edit_rw_model", $("rwModel").value.trim()); store.set("edit_rw_system", $("rwSystem").value.trim()); store.set("edit_ep", $("endpointId").value.trim()); store.set("edit_presets", $("myPresets").value); renderChips(); $("settings").close(); };
 $("health").onclick = async () => {
   store.set("edit_ep", $("endpointId").value.trim()); $("healthOut").textContent = "Checking…";
   try { const r = await api("health"); const j = await r.json(); $("healthOut").textContent = r.ok ? `Workers: ${JSON.stringify(j.workers)} · queue: ${JSON.stringify(j.jobs)}` : `Error ${r.status}`; }
