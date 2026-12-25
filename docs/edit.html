@@ -77,6 +77,13 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
       <button class="ghost" id="savePreset">Save as preset</button>
       <button class="ghost" id="clearPrompt">Clear</button>
     </div>
+    <label class="small" style="display:flex;align-items:center;gap:8px;margin-top:10px"><input type="checkbox" id="aiRewrite" style="width:auto;margin:0"> AI rewrite (looks at the image, ~3 s)</label>
+    <div class="row" style="margin-top:6px"><button class="ghost" id="previewRw">Preview rewrite</button></div>
+    <div id="rwBox" class="hidden" style="margin-top:8px">
+      <label class="lbl" for="rwOut">Rewritten prompt (editable, used as is on Generate)</label>
+      <textarea id="rwOut" style="min-height:130px;font-size:14px"></textarea>
+      <div class="small" id="rwMeta"></div>
+    </div>
   </div>
 
   <div class="card">
@@ -135,6 +142,16 @@ details summary{color:var(--mute);font-size:14px;cursor:pointer}
   <p class="small">The Runpod API key is shared with the video page (Settings there). Stored only in this browser.</p>
   <label class="lbl" for="myPresets" style="margin-top:10px">My presets: one per line, <code>label :: prompt</code></label>
   <textarea id="myPresets" style="min-height:140px;font-size:13px" placeholder="Red dress :: Change her outfit to a red dress. Keep the same face, hair, pose and background."></textarea>
+  <details style="margin-top:12px"><summary>Prompt rewriter</summary>
+    <label class="lbl" for="orKey" style="margin-top:10px">OpenRouter key (shared with the video page)</label>
+    <input type="password" id="orKey" autocomplete="off" placeholder="sk-or-…">
+    <p class="small">Stored only in this browser. Rewrite needs it; without it prompts are sent as typed.</p>
+    <label class="lbl" for="rwModel" style="margin-top:10px">Model (OpenRouter id, comma = fallbacks; empty = default)</label>
+    <input type="text" id="rwModel" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="qwen/qwen3-vl-235b-a22b-instruct">
+    <label class="lbl" for="rwSystem" style="margin-top:10px">Instructions (empty = default)</label>
+    <textarea id="rwSystem" style="min-height:160px;font-size:13px" placeholder="Default instructions"></textarea>
+    <div class="row" style="margin-top:8px"><button class="ghost" id="rwLoadDefault">Load default text</button><button class="ghost" id="rwReset">Reset to default</button></div>
+  </details>
   <div class="row" style="margin-top:16px">
     <button class="ghost" id="health">Check endpoint</button>
     <button class="primary" id="saveSettings" style="padding:12px">Save</button>
@@ -228,6 +245,80 @@ const savedCount = store.get("edit_count", "1");
 document.querySelectorAll("#count button").forEach(x => x.classList.toggle("on", x.dataset.v === savedCount));
 $("fmt").value = store.get("edit_fmt", "jpeg"); $("fmt").onchange = () => store.set("edit_fmt", $("fmt").value);
 
+
+// ---------- AI rewrite (runs in this browser via OpenRouter) ----------
+const RW_DEFAULT = `You turn a short image-edit request into one precise instruction for an image editing model.
+The attached picture(s) are the source; look at them. Image 1 is the main one.
+Rules:
+- Keep every number, measurement and size from the request exactly as written. Never drop or soften a requested change.
+- Say what must change, in concrete visual terms (shape, size, colour, material, position), and describe how the changed area should look: natural proportions, correct lighting, skin texture and shadows matching the rest of the photo.
+- Then say what must stay identical: face, hair, expression, pose, body proportions elsewhere, background, camera angle and lighting.
+- With no source image, write a full scene description: subject, look, setting, lighting, camera.
+- Plain prose, 2 to 5 sentences, no preamble, no lists. All people are adults.
+Reply with ONLY a JSON object: {"prompt": "<the instruction>"}`;
+const RW_MODELS = ["qwen/qwen3-vl-235b-a22b-instruct", "mistralai/mistral-small-3.2-24b-instruct"];
+function smallJpeg(dataUrl, max = 768) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => { const k = Math.min(1, max / Math.max(im.width, im.height)), c = document.createElement("canvas");
+      c.width = Math.round(im.width * k); c.height = Math.round(im.height * k); c.getContext("2d").drawImage(im, 0, 0, c.width, c.height); res(c.toDataURL("image/jpeg", 0.85)); };
+    im.onerror = () => rej(new Error("image decode failed")); im.src = dataUrl;
+  });
+}
+const REFUSAL = /i can.?t|i cannot|i won.?t|i.?m (sorry|not able|unable)|i am (sorry|not able|unable)|unable to|not able to|can.?t (help|assist|produce|write|create)|cannot (help|assist|produce|write|create)|against (my|the) (guidelines|polic)/i;
+async function rewritePrompt(text) {
+  const key = store.get("or_key", "");
+  if (!key) throw new Error("no OpenRouter key (Settings > Prompt rewriter)");
+  const sys = store.get("edit_rw_system", "") || RW_DEFAULT;
+  const content = [{ type: "text", text }];
+  for (const u of sources.slice(0, 3)) content.push({ type: "image_url", image_url: { url: await smallJpeg(u) } });
+  const models = (store.get("edit_rw_model", "") || RW_MODELS.join(",")).split(",").map(x => x.trim()).filter(Boolean).slice(0, 3);
+  let lastErr = "no model tried";
+  for (const m of models) {
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 60000);
+    try {
+      const r = await fetch("https://openrouter.ai/api/v1/chat/completions", { method: "POST", signal: ctl.signal,
+        headers: { "Authorization": "Bearer " + key, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: m, max_tokens: 1200, reasoning: { enabled: false }, response_format: { type: "json_object" }, temperature: 0.6,
+          messages: [{ role: "system", content: sys }, { role: "user", content }] }) });
+      const j = await r.json();
+      if (!r.ok || !j.choices) { lastErr = "OpenRouter " + r.status + ": " + JSON.stringify(j.error || j).slice(0, 160); continue; }
+      let out = (j.choices[0].message.content || "").trim();
+      if (out.includes("</think>")) out = out.split("</think>").pop().trim();
+      let d = {}; try { d = JSON.parse(out.slice(out.indexOf("{"), out.lastIndexOf("}") + 1)); } catch {}
+      const p = String(d.prompt || "").trim();
+      if (p.length < 20 || REFUSAL.test(p.slice(0, 200))) { lastErr = m.split("/").pop() + " gave no usable prompt: " + out.slice(0, 100); continue; }
+      return { prompt: p, model: j.model || m };
+    } catch (e) { lastErr = String(e.message || e); }
+    finally { clearTimeout(to); }
+  }
+  throw new Error(lastErr);
+}
+let rwFor = ""; // the typed prompt + sources that produced the text in #rwOut
+const rwSig = () => $("prompt").value.trim() + "|" + sources.length;
+async function runRewrite() {
+  const t = $("prompt").value.trim(); if (!t) { $("prompt").focus(); return null; }
+  $("rwBox").classList.remove("hidden"); $("rwMeta").textContent = "Rewriting…";
+  const t0 = Date.now();
+  try {
+    const r = await rewritePrompt(t);
+    $("rwOut").value = r.prompt; rwFor = rwSig();
+    $("rwMeta").textContent = `${r.model.split("/").pop()} · ${Math.round((Date.now() - t0) / 100) / 10}s`;
+    return r.prompt;
+  } catch (e) { $("rwMeta").textContent = "Rewrite failed, original prompt used: " + e.message; return null; }
+}
+$("previewRw").onclick = async () => { $("previewRw").disabled = true; await runRewrite(); $("previewRw").disabled = false; };
+$("aiRewrite").checked = store.get("edit_aiRewrite", "1") === "1";
+$("aiRewrite").onchange = () => store.set("edit_aiRewrite", $("aiRewrite").checked ? "1" : "0");
+async function finalPrompt() {
+  const typed = $("prompt").value.trim();
+  if (!$("aiRewrite").checked || !store.get("or_key", "")) return typed;
+  if ($("rwOut").value.trim() && rwFor === rwSig()) return $("rwOut").value.trim();
+  return (await runRewrite()) || typed;
+}
+$("rwReset").onclick = () => { $("rwModel").value = ""; $("rwSystem").value = ""; };
+$("rwLoadDefault").onclick = () => { $("rwSystem").value = RW_DEFAULT; };
+
 // ---------- job ----------
 let pollTimer = null, tickTimer = null, jobId = null;
 function setStatus(t, pct) { $("status").textContent = t; if (pct != null) $("barFill").style.transform = `scaleX(${Math.max(2, Math.min(100, pct)) / 100})`; }
@@ -239,13 +330,15 @@ $("go").onclick = async () => {
   const { key, ep } = cfg();
   if (!key) { alert("Add your Runpod API key in the video page's Settings first."); return; }
   if (!ep) { $("settings").showModal(); return; }
-  const prompt = $("prompt").value.trim();
-  if (!prompt) { $("prompt").focus(); return; }
+  if (!$("prompt").value.trim()) { $("prompt").focus(); return; }
+  prewarm();
+  $("go").disabled = true; $("jobCard").classList.remove("hidden"); $("error").textContent = ""; setStatus("Rewriting prompt…", 3);
+  const prompt = await finalPrompt();
   const input = { prompt, count: +document.querySelector("#count .on").dataset.v, format: $("fmt").value };
   const sd = parseInt($("seed").value, 10); input.seed = Number.isFinite(sd) ? sd : -1;
   if (sources.length) { input.images = sources.map(u => u.split(",")[1]); }
   else { input.width = +$("w").value || 1024; input.height = +$("h").value || 1024; }
-  $("go").disabled = true; $("error").textContent = ""; $("jobCard").classList.remove("hidden"); setStatus("Submitting…", 3);
+  setStatus("Submitting…", 3);
   let r;
   try { r = await api("run", { method: "POST", body: JSON.stringify({ input }) }); } catch (e) { return fail("Network error: " + e.message); }
   if (!r.ok) return fail(`Submit failed (${r.status}): ` + (await r.text()).slice(0, 300));
@@ -332,8 +425,8 @@ $("histClear").onclick = async () => { if (confirm("Delete all saved images?")) 
 renderHist();
 
 // ---------- settings ----------
-$("openSettings").onclick = () => { $("endpointId").value = cfg().ep; $("myPresets").value = store.get("edit_presets", ""); $("healthOut").textContent = ""; $("settings").showModal(); };
-$("saveSettings").onclick = () => { store.set("edit_ep", $("endpointId").value.trim()); store.set("edit_presets", $("myPresets").value); renderChips(); $("settings").close(); };
+$("openSettings").onclick = () => { $("orKey").value = store.get("or_key", ""); $("rwModel").value = store.get("edit_rw_model", ""); $("rwSystem").value = store.get("edit_rw_system", ""); $("endpointId").value = cfg().ep; $("myPresets").value = store.get("edit_presets", ""); $("healthOut").textContent = ""; $("settings").showModal(); };
+$("saveSettings").onclick = () => { store.set("or_key", $("orKey").value.trim()); store.set("edit_rw_model", $("rwModel").value.trim()); store.set("edit_rw_system", $("rwSystem").value.trim()); store.set("edit_ep", $("endpointId").value.trim()); store.set("edit_presets", $("myPresets").value); renderChips(); $("settings").close(); };
 $("health").onclick = async () => {
   store.set("edit_ep", $("endpointId").value.trim()); $("healthOut").textContent = "Checking…";
   try { const r = await api("health"); const j = await r.json(); $("healthOut").textContent = r.ok ? `Workers: ${JSON.stringify(j.workers)} · queue: ${JSON.stringify(j.jobs)}` : `Error ${r.status}`; }
